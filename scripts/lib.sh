@@ -60,16 +60,23 @@ wait_health() {  # name url pid [tries]
     echo "$1 not ready"; return 1
 }
 
-# Qwen3-32B-FP8 (no-think) + Qwen3-Embedding-0.6B on vLLM, flags as in the paper setup.
+# Qwen3-32B-FP8 + Qwen3-Embedding-0.6B on vLLM, flags as in the paper setup.
+# THINKING=0 (default): the paper's no-think template.
+# THINKING=1: Qwen3's own template (reasoning on), reasoning split out of the answer.
+# THINKING=raw: Qwen3's own template, reasoning left in the answer text, as
+#   AMA-Bench serves it (AMA-Bench strips <think>...</think> itself).
 # Started one after the other: each sizes itself from the GPU memory still free.
 start_models() {
+    local template=(--chat-template "$ASP_MEMORYARENA/local_runs/qwen3_32b_no_think.jinja")
+    [[ "${THINKING:-0}" == 1 ]] && template=(--reasoning-parser qwen3)
+    [[ "${THINKING:-0}" == raw ]] && template=()
     "$ASP_PYTHON" -m vllm.entrypoints.openai.api_server \
         --model "$ASP_LLM_MODEL" --served-model-name Qwen/Qwen3-32B \
         --host 127.0.0.1 --port "$ASP_LLM_PORT" --dtype auto \
         --gpu-memory-utilization "$ASP_LLM_GPU_UTIL" --max-model-len "$ASP_MAX_MODEL_LEN" --enforce-eager \
         --tensor-parallel-size "$ASP_VLLM_TP" \
         --enable-auto-tool-choice --tool-call-parser hermes \
-        --chat-template "$ASP_MEMORYARENA/local_runs/qwen3_32b_no_think.jinja" \
+        "${template[@]}" \
         > "$OUT/vllm.log" 2>&1 &
     CHILDREN+=("$!")
     wait_health LLM "http://127.0.0.1:$ASP_LLM_PORT/health" "$!" || { tail -60 "$OUT/vllm.log"; return 1; }

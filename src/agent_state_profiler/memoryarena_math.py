@@ -1,0 +1,109 @@
+"""Run MemoryArena's formal-reasoning scripts with optional run-time adjustments.
+
+MemoryArena itself stays at upstream + port.patch; these options are applied from
+outside by wrapping classes before the script runs. With no option set, the run is
+exactly ``python run_math.py ...`` / the offline judge.
+
+    python -m agent_state_profiler.memoryarena_math run   -c CONFIG --paper_names P
+    python -m agent_state_profiler.memoryarena_math judge CONFIG --paper_name P --judge_model M
+
+Environment options:
+  ASP_LLM_MAX_TOKENS=N   raise the agent's output cap (hard-coded 4096 in agent/math.py);
+                         needed when the model thinks before answering.
+  ASP_STEP_JUDGE=1       judge every subtask right after it is answered, as upstream
+                         MemoryArena does (the port defers judging to after the run).
+                         With memory.judge_result_in_memory=true in the config, the
+                         verdict (CORRECT/INCORRECT) is written into memory with the
+                         subtask, so later subtasks know which earlier answers failed.
+  ASP_JUDGE_MODEL=NAME   model for ASP_STEP_JUDGE (default Qwen/Qwen3-32B).
+  ASP_JUDGE_NO_THINK=1   ask the judge for a direct yes/no (Qwen3 enable_thinking=False).
+"""
+import functools
+import os
+import runpy
+import sys
+import time
+
+from agent_state_profiler.paths import arena
+
+ARENA = arena()
+JUDGE_SYSTEM = "You are a helpful assistant that judges the equivalence of two mathematical expressions."
+
+
+def _patch_openai() -> None:
+    max_tokens = int(os.environ.get("ASP_LLM_MAX_TOKENS") or 0)
+    judge_no_think = os.environ.get("ASP_JUDGE_NO_THINK") == "1"
+    if not max_tokens and not judge_no_think:
+        return
+    from openai.resources.chat.completions import Completions
+
+    original = Completions.create
+
+    @functools.wraps(original)
+    def create(self, *args, **kwargs):
+        messages = kwargs.get("messages") or []
+        is_judge = bool(messages) and messages[0].get("content") == JUDGE_SYSTEM
+        if is_judge and judge_no_think:
+            extra = dict(kwargs.get("extra_body") or {})
+            extra.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
+            kwargs["extra_body"] = extra
+        elif max_tokens:
+            for key in ("max_tokens", "max_completion_tokens"):
+                if key in kwargs and kwargs[key] is not None and kwargs[key] < max_tokens:
+                    kwargs[key] = max_tokens
+        return original(self, *args, **kwargs)
+
+    Completions.create = create
+
+
+def _patch_step_judge() -> None:
+    if os.environ.get("ASP_STEP_JUDGE") != "1":
+        return
+    from openai import OpenAI
+
+    from env.env_client import EnvironmentClient
+    from env.env_systems.formal_reasoning_env.eval_math_judgements import _judge_one
+
+    judge_model = os.environ.get("ASP_JUDGE_MODEL", "Qwen/Qwen3-32B")
+    client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"), base_url=os.environ.get("OPENAI_BASE_URL"))
+    original = EnvironmentClient.step
+
+    @functools.wraps(original)
+    def step(self, action, ground_truth=None, need_judge=False, **kwargs):
+        result = original(self, action, ground_truth=ground_truth, need_judge=need_judge, **kwargs)
+        observation = result.get("observation") or {}
+        if ground_truth is None or result.get("judge_result") is not None:
+            return result
+        query = action.get("prompt", "") if isinstance(action, dict) else ""
+        answer = observation.get("final")
+        t0 = time.perf_counter()
+        is_correct, feedback = _judge_one(client, judge_model, query, str(answer), str(ground_truth))
+        verdict = {"is_correct": is_correct, "feedback": feedback,
+                   "judge_model": judge_model, "wall_s": time.perf_counter() - t0}
+        result["judge_result"] = verdict
+        result["reward"] = 1.0 if is_correct else 0.0
+        observation["judge_result"], observation["reward"] = verdict, result["reward"]
+        return result
+
+    EnvironmentClient.step = step
+
+
+def main() -> None:
+    if len(sys.argv) < 2 or sys.argv[1] not in ("run", "judge"):
+        sys.exit(__doc__)
+    mode, rest = sys.argv[1], sys.argv[2:]
+    sys.path.insert(0, str(ARENA))
+    os.chdir(ARENA)
+    _patch_openai()
+    if mode == "run":
+        _patch_step_judge()
+        sys.argv = [str(ARENA / "run_math.py"), *rest]
+        runpy.run_path(str(ARENA / "run_math.py"), run_name="__main__")
+    else:
+        module = "env.env_systems.formal_reasoning_env.eval_math_judgements"
+        sys.argv = [module, *rest]
+        runpy.run_module(module, run_name="__main__", alter_sys=True)
+
+
+if __name__ == "__main__":
+    main()

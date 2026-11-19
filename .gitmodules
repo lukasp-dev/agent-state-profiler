@@ -2,3 +2,7 @@
 	path = third_party/MemoryArena
 	url = https://github.com/ZexueHe/MemoryArena
 	ignore = dirty
+[submodule "third_party/AMA-Bench"]
+	path = third_party/AMA-Bench
+	url = https://github.com/AMA-Bench/AMA-Bench
+	ignore = dirty

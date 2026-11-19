@@ -27,6 +27,11 @@ upstream repository (commit 6cd9de14b71915e39ac742a20dc33785e14b6aab), which
 scripts/setup.sh fetches and patches locally. MemoryArena is subject to its
 authors' terms.
 
+-------------------------------------------------------------------------------
+AMA-Bench, https://github.com/AMA-Bench/AMA-Bench, Copyright (c) 2026 AMA-Bench Team,
+MIT License. Not redistributed: third_party/AMA-Bench is a git submodule
+(commit ddfd319e0be33424288c13806f1eafc63e625b59), used unmodified.
+
 Datasets and model weights (ZexueHe/memoryarena, ai-hyz/MemoryArena-product-db,
-Qwen3 models) are downloaded at run time from their sources and are covered by
+AMA-bench/AMA-bench, Qwen3 models) are downloaded at run time from their sources and are covered by
 their own licenses.

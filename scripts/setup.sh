@@ -1,8 +1,10 @@
 #!/bin/bash
-# Fetch MemoryArena at the pinned commit and apply the paper port on top of it.
+# Fetch the benchmarks at their pinned commits:
+#   MemoryArena + the paper port (patches/memoryarena/port.patch)
+#   AMA-Bench, unmodified (its extra memory methods live in src/agent_state_profiler/ama_bench)
 # Safe to re-run: an already-patched checkout is verified, not patched twice.
-#   bash scripts/setup.sh            # uses third_party/MemoryArena
-#   ASP_MEMORYARENA=/path bash scripts/setup.sh
+#   bash scripts/setup.sh            # uses third_party/*
+#   ASP_MEMORYARENA=/path ASP_AMA_BENCH=/path bash scripts/setup.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MA="${ASP_MEMORYARENA:-$ROOT/third_party/MemoryArena}"
@@ -46,3 +48,15 @@ missing=0
 for f in "${MARKERS[@]}"; do [[ -e "$MA/$f" ]] || { echo "missing after patch: $f"; missing=1; }; done
 (( missing == 0 )) || exit 1
 echo "MemoryArena ready at $MA (upstream $PIN + port.patch)"
+
+# --- AMA-Bench: pinned upstream, no patch ---
+AMA="${ASP_AMA_BENCH:-$ROOT/third_party/AMA-Bench}"
+AMA_PIN=ddfd319e0be33424288c13806f1eafc63e625b59
+if [[ "$AMA" == "$ROOT/third_party/AMA-Bench" ]]; then
+    git -C "$ROOT" submodule update --init third_party/AMA-Bench
+fi
+[[ "$(git -C "$AMA" rev-parse HEAD)" == "$AMA_PIN" ]] || { echo "AMA-Bench not at $AMA_PIN"; exit 1; }
+[[ -z "$(git -C "$AMA" diff --name-only)" ]] \
+    || { echo "AMA-Bench has local edits; it is used unmodified. Reset with: git -C $AMA checkout ."; exit 1; }
+[[ -f "$AMA/src/run.py" && -f "$AMA/src/method_register.py" ]] || { echo "AMA-Bench checkout incomplete"; exit 1; }
+echo "AMA-Bench ready at $AMA (upstream $AMA_PIN)"

@@ -6,14 +6,27 @@
 #   bash scripts/run_physics.sh
 #   BACKENDS="bm25 mem0" PAPER=2310.20045 bash scripts/run_physics.sh
 #   bash scripts/submit_slurm.sh physics
+# Options that leave Pass E to get answers right (see memoryarena_math.py):
+#   THINKING=1     Qwen3 reasoning on; output cap raised to ASP_LLM_MAX_TOKENS (16384)
+#   STEP_JUDGE=1   judge each subtask during the run, verdict written into memory
 set -euo pipefail
 ASP_ROOT="${ASP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 . "$ASP_ROOT/scripts/lib.sh"
 load_site
 BACKENDS="${BACKENDS:-bm25 hipporag mem0 letta}"
 export PAPER="${PAPER:-2310.20045}"
-JUDGE_MODEL="${JUDGE_MODEL:-Qwen/Qwen3-32B}"
-new_run_dir "physics-${RUN_LABEL:-passE}"
+export JUDGE_MODEL="${JUDGE_MODEL:-Qwen/Qwen3-32B}"
+export THINKING="${THINKING:-0}" STEP_JUDGE="${STEP_JUDGE:-0}"
+if [[ "$THINKING" == 1 ]]; then
+    export ASP_LLM_MAX_TOKENS="${ASP_LLM_MAX_TOKENS:-16384}" ASP_JUDGE_NO_THINK=1
+    # Qwen3 recommends sampling (not greedy) in thinking mode.
+    export AGENT_TEMPERATURE="${AGENT_TEMPERATURE:-0.6}"
+fi
+if [[ "$STEP_JUDGE" == 1 ]]; then
+    export ASP_STEP_JUDGE=1 ASP_JUDGE_MODEL="$JUDGE_MODEL"
+fi
+variant=""; [[ "$THINKING" == 1 ]] && variant+="-think"; [[ "$STEP_JUDGE" == 1 ]] && variant+="-stepjudge"
+new_run_dir "physics-${RUN_LABEL:-passE}$variant"
 mkdir -p "$OUT/configs" "$OUT/results"
 MA="$ASP_MEMORYARENA"
 cd "$MA"
@@ -47,9 +60,15 @@ for b in backends:
             ik.update(llm_model=c["agent"]["model_name"], llm_base_url=llm, llm_api_key=c["agent"]["api_key"])
         c["memory"]["init_kwargs"] = ik
     c["output"]["json_output_dir"] = f"{out}/results"
+    if env.get("AGENT_TEMPERATURE"):
+        c["agent"]["temperature"] = float(env["AGENT_TEMPERATURE"])
+    if env.get("STEP_JUDGE") == "1":
+        c["memory"]["judge_result_in_memory"] = True
     json.dump(c, open(f"{out}/configs/passE_{b}.json", "w"), indent=2)
 json.dump({"workload": "MemoryArena formal_reasoning_phys (paper Pass E)", "paper": env["PAPER"],
            "backends": backends, "judge_model": env.get("JUDGE_MODEL", "Qwen/Qwen3-32B"),
+           "thinking": env.get("THINKING") == "1", "step_judge": env.get("STEP_JUDGE") == "1",
+           "agent_temperature": env.get("AGENT_TEMPERATURE"), "llm_max_tokens": env.get("ASP_LLM_MAX_TOKENS"),
            "slurm_job_id": env.get("SLURM_JOB_ID"), "llm": "Qwen3-32B-FP8 (no-think)",
            "embedding": "Qwen3-Embedding-0.6B", "vllm_tp": env["ASP_VLLM_TP"]},
           open(f"{out}/run_manifest.json", "w"), indent=2)
@@ -69,10 +88,10 @@ wait_health env "http://127.0.0.1:$ASP_ENV_PORT/openapi.json" "${CHILDREN[-1]}" 
 
 for B in $BACKENDS; do
     echo "=== $B on $PAPER ($(date +%T))"
-    "$ASP_PYTHON" -u run_math.py -c "$OUT/configs/passE_$B.json" --paper_names "$PAPER" \
+    "$ASP_PYTHON" -u -m agent_state_profiler.memoryarena_math run -c "$OUT/configs/passE_$B.json" --paper_names "$PAPER" \
         > "$OUT/run_math_$B.log" 2>&1 || echo "  $B failed (see run_math_$B.log)"
     echo "=== judging $B with $JUDGE_MODEL ($(date +%T))"
-    "$ASP_PYTHON" -u -m env.env_systems.formal_reasoning_env.eval_math_judgements "$OUT/configs/passE_$B.json" \
+    "$ASP_PYTHON" -u -m agent_state_profiler.memoryarena_math judge "$OUT/configs/passE_$B.json" \
         --paper_name "$PAPER" --judge_model "$JUDGE_MODEL" > "$OUT/judge_$B.log" 2>&1 \
         || echo "  judge $B reported errors (see judge_$B.log)"
 done

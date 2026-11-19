@@ -1,0 +1,117 @@
+#!/bin/bash
+# AMA-Bench (open-ended QA over long agent trajectories) with one memory method.
+#   METHOD=longcontext bash scripts/run_ama_bench.sh
+#   METHOD=mem0 EPISODE_IDS=30,31 bash scripts/run_ama_bench.sh
+#   METHOD=hipporag2 bash scripts/submit_slurm.sh ama-bench
+# Methods:
+#   AMA-Bench's own:   longcontext bm25 embedding ama_agent (ama_agent needs `pip install ray`)
+#   shared memory server (same code as the MemoryArena runs):
+#                      mem0 memgpt(=Letta) hipporag2 memorag server-bm25 server-longcontext
+# Model setup follows AMA-Bench's: Qwen3-32B with its default template (thinking on,
+# reasoning stripped from answers by AMA-Bench), 32000 context, 8192 output tokens,
+# temperature 0, Qwen3-32B as judge. Differences: FP8 weights, and the embedding
+# model is Qwen3-Embedding-0.6B (AMA-Bench's embedding method uses the 4B one).
+# Episode selection (pick one): EPISODE_IDS=1,2,3 | SAMPLES=N | DOMAINS=a,b
+set -euo pipefail
+ASP_ROOT="${ASP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+. "$ASP_ROOT/scripts/lib.sh"
+load_site
+METHOD="${METHOD:-longcontext}"
+SUBSET="${SUBSET:-openend}"
+AMA="${ASP_AMA_BENCH:-$ASP_ROOT/third_party/AMA-Bench}"
+: "${ASP_AMA_BENCH_DATA:=$ASP_ROOT/data/ama-bench}"
+export ASP_AMA_BENCH="$AMA" ASP_AMA_BENCH_DATA
+[[ -f "$AMA/src/run.py" ]] || { echo "AMA-Bench not found at $AMA; run scripts/setup.sh"; exit 1; }
+case "$METHOD" in
+    longcontext|bm25|embedding|ama_agent) NEEDS_MEMORY_SERVER=0 ;;
+    mem0|memgpt|hipporag2|memorag|server-bm25|server-longcontext) NEEDS_MEMORY_SERVER=1 ;;
+    *) echo "unknown METHOD=$METHOD"; exit 2 ;;
+esac
+if [[ "$METHOD" == memorag && "${ASP_ALLOW_MEMORAG:-0}" != 1 ]]; then
+    echo "memorag is not ported to local models yet (upstream defaults to gpt-4.1-mini + OpenAI embeddings)."
+    echo "Set ASP_ALLOW_MEMORAG=1 to try it anyway."; exit 2
+fi
+TEST_FILE="$ASP_AMA_BENCH_DATA/test/open_end_qa_set.jsonl"
+[[ "$SUBSET" == mcq ]] && TEST_FILE="$ASP_AMA_BENCH_DATA/test/mcq_set.jsonl"
+if [[ ! -f "$TEST_FILE" ]]; then
+    echo "downloading AMA-bench/AMA-bench to $ASP_AMA_BENCH_DATA"
+    "$ASP_PYTHON" -c "import sys; from huggingface_hub import snapshot_download; snapshot_download('AMA-bench/AMA-bench', repo_type='dataset', local_dir=sys.argv[1])" "$ASP_AMA_BENCH_DATA"
+fi
+[[ -f "$TEST_FILE" ]] || { echo "$TEST_FILE missing after download"; exit 1; }
+
+new_run_dir "ama-bench-${METHOD}${RUN_LABEL:+-$RUN_LABEL}"
+mkdir -p "$OUT/configs" "$OUT/results"
+export ASP_SESSION_ID="ama-bench-$METHOD"
+
+# Model, judge and method configs in AMA-Bench's own format, pointing at our servers.
+"$ASP_PYTHON" - "$OUT" "$METHOD" "$AMA" <<'PY'
+import json, os, sys, yaml
+out, method, ama = sys.argv[1:]
+env = os.environ
+llm_url = f"http://127.0.0.1:{env['ASP_LLM_PORT']}/v1"
+emb_url = f"http://127.0.0.1:{env['ASP_EMBED_PORT']}/v1"
+
+def llm_config(max_response_len):
+    return {"provider": "vllm", "model": "Qwen/Qwen3-32B", "vllm_host": "127.0.0.1",
+            "vllm_port": int(env["ASP_LLM_PORT"]), "timeout": 600, "max_model_len": 32000,
+            "vllm_launch": {"max_model_len": 32000, "max_response_len": max_response_len}}
+
+yaml.safe_dump(llm_config(8192), open(f"{out}/configs/llm.yaml", "w"))      # configs/qwen3-32B.yaml
+yaml.safe_dump(llm_config(4096), open(f"{out}/configs/judge.yaml", "w"))    # configs/llm_judge.yaml
+if method in ("bm25", "embedding"):
+    cfg = json.load(open(f"{ama}/configs/method_configs/{method}_config.json"))
+    if cfg.get("embedding_engine"):
+        cfg["embedding_model"] = "Qwen/Qwen3-Embedding-0.6B"
+        cfg["embedding_engine"].update(model_name="Qwen/Qwen3-Embedding-0.6B", base_url=emb_url)
+    json.dump(cfg, open(f"{out}/configs/method.json", "w"), indent=2)
+elif method == "ama_agent":
+    cfg = yaml.safe_load(open(f"{ama}/configs/ama_agent.yaml"))
+    cfg["model"], cfg["base_url"] = "Qwen/Qwen3-32B", llm_url
+    if cfg.get("embedding_engine"):
+        cfg["embedding_engine"].update(model_name="Qwen/Qwen3-Embedding-0.6B", base_url=emb_url,
+                                       port=int(env["ASP_EMBED_PORT"]), auto_launch=False)
+    yaml.safe_dump(cfg, open(f"{out}/configs/method.yaml", "w"))
+
+# Memory-server backends: same constructor kwargs as the MemoryArena physics configs.
+embedding_cfg = {"embedding_model": "Qwen/Qwen3-Embedding-0.6B", "embedding_base_url": emb_url,
+                 "embedding_api_key_env": "OPENAI_API_KEY", "embedding_dim": 1024}
+llm_kw = {"llm_model": "Qwen/Qwen3-32B", "llm_base_url": llm_url, "llm_api_key": "local-placeholder"}
+INIT = {"mem0": {"chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
+        "memgpt": {"letta_mode": "chat", "chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
+        "hipporag2": {"chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
+        "memorag": {}, "server-bm25": {}, "server-longcontext": {}}
+init = INIT.get(method)
+if init is not None:
+    json.dump(init, open(f"{out}/configs/memory_init_kwargs.json", "w"), indent=2)
+json.dump({"workload": "AMA-Bench", "subset": env.get("SUBSET", "openend"), "method": method,
+           "llm": "Qwen3-32B-FP8, default Qwen3 template (thinking on)", "judge": "Qwen3-32B",
+           "embedding": "Qwen3-Embedding-0.6B", "episode_ids": env.get("EPISODE_IDS"),
+           "samples": env.get("SAMPLES"), "domains": env.get("DOMAINS"),
+           "slurm_job_id": env.get("SLURM_JOB_ID"), "vllm_tp": env["ASP_VLLM_TP"]},
+          open(f"{out}/run_manifest.json", "w"), indent=2)
+PY
+
+trap cleanup_children EXIT TERM INT
+THINKING=raw ASP_MAX_MODEL_LEN=32000 start_models
+if (( NEEDS_MEMORY_SERVER )); then
+    export ASP_MEMORY_INIT_KWARGS="$(cat "$OUT/configs/memory_init_kwargs.json")"
+    mkdir -p "$OUT/memory-state"
+    (cd "$ASP_MEMORYARENA" && TMPDIR="$OUT/memory-state" PYTHONPATH="$ASP_ROOT/src:$ASP_MEMORYARENA" \
+        "$ASP_PYTHON" -m agent_state_profiler.services memory --port "$ASP_MEM_PORT") > "$OUT/memory-server.log" 2>&1 &
+    CHILDREN+=("$!")
+    wait_health memory "http://127.0.0.1:$ASP_MEM_PORT/openapi.json" "${CHILDREN[-1]}" 60
+fi
+
+args=(--llm-server vllm --llm-config "$OUT/configs/llm.yaml" --subset "$SUBSET" --method "$METHOD"
+      --test-file "$TEST_FILE" --judge-config "$OUT/configs/judge.yaml" --judge-server vllm
+      --output-dir "$OUT/results")
+[[ -f "$OUT/configs/method.json" ]] && args+=(--method-config "$OUT/configs/method.json")
+[[ -f "$OUT/configs/method.yaml" ]] && args+=(--method-config "$OUT/configs/method.yaml")
+[[ -n "${EPISODE_IDS:-}" ]] && args+=(--episode-ids "$EPISODE_IDS")
+[[ -n "${SAMPLES:-}" ]] && args+=(--samples "$SAMPLES")
+[[ -n "${DOMAINS:-}" ]] && args+=(--domains "$DOMAINS")
+# AMA-Bench imports its own top-level `src` and `utils`; keep MemoryArena off the path here.
+PYTHONPATH="$ASP_ROOT/src" "$ASP_PYTHON" -u -m agent_state_profiler.ama_bench.run "${args[@]}" \
+    > "$OUT/ama-bench.log" 2>&1 || { echo "AMA-Bench failed (see ama-bench.log)"; tail -30 "$OUT/ama-bench.log"; exit 1; }
+tail -40 "$OUT/ama-bench.log" | tee "$OUT/summary.txt"
+echo "run dir: $OUT"
