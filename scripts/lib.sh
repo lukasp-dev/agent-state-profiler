@@ -1,4 +1,4 @@
-# Shared by run_physics.sh and run_shopping.sh; source it, do not run it.
+# Shared by the scripts/run_*.sh launchers; source it, do not run it.
 # Needs ASP_ROOT (the repo root) set by the caller.
 
 load_site() {
@@ -16,7 +16,10 @@ load_site() {
     : "${ASP_VLLM_TP:=1}" "${ASP_LLM_GPU_UTIL:=0.75}" "${ASP_EMBED_GPU_UTIL:=0.15}" "${ASP_MAX_MODEL_LEN:=32768}"
     : "${ASP_LLM_PORT:=18080}" "${ASP_EMBED_PORT:=18081}" "${ASP_MEM_PORT:=18000}"
     : "${ASP_ENV_PORT:=18001}" "${ASP_SHOP_ENV_PORT:=18005}" "${ASP_WEBSHOP_PORT:=36004}"
-    export ASP_MEMORYARENA ASP_RUNS_DIR
+    # Child processes (config generators, runners) read these, so export the defaults too.
+    export ASP_PYTHON ASP_MEMORYARENA ASP_RUNS_DIR ASP_LLM_MODEL ASP_EMBED_MODEL \
+        ASP_VLLM_TP ASP_LLM_GPU_UTIL ASP_EMBED_GPU_UTIL ASP_MAX_MODEL_LEN \
+        ASP_LLM_PORT ASP_EMBED_PORT ASP_MEM_PORT ASP_ENV_PORT ASP_SHOP_ENV_PORT ASP_WEBSHOP_PORT
     [[ -f "$ASP_MEMORYARENA/memory/memory_systems/bm25.py" ]] \
         || { echo "MemoryArena not prepared at $ASP_MEMORYARENA; run scripts/setup.sh"; exit 1; }
     # Local endpoints only; the OpenAI SDK just needs a non-empty key.
@@ -67,6 +70,8 @@ wait_health() {  # name url pid [tries]
 #   AMA-Bench serves it (AMA-Bench strips <think>...</think> itself).
 # Started one after the other: each sizes itself from the GPU memory still free.
 start_models() {
+    # ASP_DRY_RUN=1: stop here, after the run dir and configs are written (no GPU needed).
+    if [[ "${ASP_DRY_RUN:-0}" == 1 ]]; then echo "dry run: stopping before model servers; run dir $OUT"; exit 0; fi
     local template=(--chat-template "$ASP_MEMORYARENA/local_runs/qwen3_32b_no_think.jinja")
     [[ "${THINKING:-0}" == 1 ]] && template=(--reasoning-parser qwen3)
     [[ "${THINKING:-0}" == raw ]] && template=()
