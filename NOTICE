@@ -1,0 +1,32 @@
+agent-state-profiler
+Copyright 2026 The agent-state-profiler authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software from the following projects.
+
+-------------------------------------------------------------------------------
+patches/memoryarena/port.patch
+
+From agent-memory-profiling, https://github.com/Tambe-Lab/agent-memory-profiling
+(external/memoryarena_port/port.patch at commit
+30a157b7b49f732ee4b961cb19d7f877cf475f81), Copyright 2026 Tambe Lab,
+licensed under the Apache License, Version 2.0. Redistributed unmodified.
+
+The patch adds copies of third-party memory systems under
+memory/memory_systems/_vendor/ (mem0, HippoRAG, Letta, MIRIX, A-Mem, SimpleMem
+and others). Each remains under its own upstream license. Only SimpleMem's
+LICENSE file is included in the patch; agent-memory-profiling's FORKS.md
+describes the origins of the others.
+TODO before release: list each vendored project with its license here.
+
+-------------------------------------------------------------------------------
+MemoryArena, https://github.com/ZexueHe/MemoryArena
+
+Not redistributed. third_party/MemoryArena is a git submodule pointing at the
+upstream repository (commit 6cd9de14b71915e39ac742a20dc33785e14b6aab), which
+scripts/setup.sh fetches and patches locally. MemoryArena is subject to its
+authors' terms.
+
+Datasets and model weights (ZexueHe/memoryarena, ai-hyz/MemoryArena-product-db,
+Qwen3 models) are downloaded at run time from their sources and are covered by
+their own licenses.

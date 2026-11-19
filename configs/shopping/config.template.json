@@ -1,0 +1,66 @@
+{
+  "task_name": "shopping",
+  "agent": {
+    "model_name": "Qwen/Qwen3-32B",
+    "temperature": 0,
+    "max_tokens": 4096,
+    "backend": "openai",
+    "api_key": "local-placeholder",
+    "base_url": "http://127.0.0.1:${ASP_LLM_PORT}/v1"
+  },
+  "memory": {
+    "use_step_memory": false,
+    "memory_system_name": "mem0",
+    "server_url": "http://127.0.0.1:${ASP_MEM_PORT}",
+    "timeout": 1800,
+    "init_kwargs": {
+      "llm_model": "Qwen/Qwen3-32B",
+      "llm_base_url": "http://127.0.0.1:${ASP_LLM_PORT}/v1",
+      "llm_api_key": "local-placeholder",
+      "embedding_cfg": {
+        "embedding_model": "Qwen/Qwen3-Embedding-0.6B",
+        "embedding_base_url": "http://127.0.0.1:${ASP_EMBED_PORT}/v1",
+        "embedding_api_key_env": "OPENAI_API_KEY",
+        "embedding_dim": 1024
+      }
+    }
+  },
+  "env": {
+    "env_name": "webshop",
+    "env_server_url": "http://127.0.0.1:${ASP_SHOP_ENV_PORT}",
+    "timeout": 3000,
+    "env_config": {
+      "upstream_env_server_base": "http://127.0.0.1:${ASP_WEBSHOP_PORT}",
+      "bootstrap_upstream_env": true,
+      "restart_upstream_env": false,
+      "upstream_launch_module": "agent_state_profiler.webshop_lite",
+      "upstream_webshop_data_root": "${ASP_SHOPPING_DATA}",
+      "upstream_limit_goals": 50,
+      "upstream_ready_timeout": 600,
+      "reuse_env": true,
+      "env_id_cache_file": ".env_id_cache_{port}_memoryarena_shopping.json",
+      "clear_env_id_cache_on_restart": true,
+      "clear_python_cache_on_restart": false,
+      "upstream_log_file": "${ASP_OUT}/upstream_webshop_{port}.log",
+      "action_format": "react",
+      "enable_feedback": false,
+      "product_catalog_dir": "${ASP_SHOPPING_DATA}/product_catalog",
+      "domain_data_path": "${ASP_SHOPPING_DATA}/domain_data.json"
+    }
+  },
+  "task_specific": {
+    "task_category": "baking",
+    "task_file_limit": 1,
+    "max_steps": 30,
+    "split_steps": true,
+    "resume": false,
+    "include_history": false,
+    "task_file": "${ASP_OUT}/task.json"
+  },
+  "output": {
+    "output_dir": "${ASP_OUT}/results",
+    "save_trajectories": true,
+    "save_metrics": true,
+    "save_interactions": true
+  }
+}

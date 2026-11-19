@@ -1,0 +1,80 @@
+# --- Machine-specific settings and secrets ---
+configs/site.env
+configs/*.local.env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.netrc
+.git-credentials
+
+# --- Run outputs (default ASP_RUNS_DIR is ./runs) ---
+runs/
+artifacts/
+results/
+outputs/
+logs/
+slurm-*.log
+slurm-*.out
+*.log
+nohup.out
+trace*.jsonl
+state_snapshots/
+graph_views/
+
+# --- Datasets, model weights and caches (downloaded at run time) ---
+data/
+models/
+hf_cache/
+.cache/
+tiktoken_cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.onnx
+*.npy
+*.parquet
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# --- Memory backend stores (Qdrant / SQLite / Chroma) ---
+*.sqlite
+*.sqlite3
+*.db
+qdrant_storage/
+chroma*/
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+env/
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# --- Editors, OS, tooling ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.claude/
+
+# Patch files are tracked even though they look like build inputs.
+!patches/**/*.patch
