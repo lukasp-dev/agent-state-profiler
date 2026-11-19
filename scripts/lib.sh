@@ -53,14 +53,16 @@ cleanup_children() {
     for child in "${CHILDREN[@]}"; do kill "$child" 2>/dev/null || true; done
 }
 
-wait_health() {  # name url pid [tries]
+# Model servers can take a long time to start when the shared filesystem is slow
+# (vLLM imports and weights load from it): ASP_SERVER_WAIT_S, default 3600 s.
+wait_health() {  # name url pid [tries of 5 s]
     local i
-    for ((i = 0; i < ${4:-360}; i++)); do
+    for ((i = 0; i < ${4:-$(( ${ASP_SERVER_WAIT_S:-3600} / 5 ))}; i++)); do
         if curl -fsS "$2" > /dev/null 2>&1; then echo "$1 ready"; return 0; fi
         kill -0 "$3" 2>/dev/null || { echo "$1 died"; return 1; }
         sleep 5
     done
-    echo "$1 not ready"; return 1
+    echo "$1 not ready after $(( i * 5 )) s"; return 1
 }
 
 # Qwen3-32B-FP8 + Qwen3-Embedding-0.6B on vLLM, flags as in the paper setup.
