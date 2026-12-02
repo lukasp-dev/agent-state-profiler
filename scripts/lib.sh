@@ -114,6 +114,10 @@ new_run_dir() {
     export ASP_OUT="$OUT"
     hostname > "$OUT/host.txt"
     nvidia-smi > "$OUT/gpu-info.txt" 2>&1 || true
+    # power and clock limits: a throttle reason (e.g. sw_power in resources.jsonl) only means
+    # something against the limit it hit
+    { echo; nvidia-smi --query-gpu=index,name,power.limit,enforced.power.limit,power.default_limit,power.max_limit,clocks.max.sm,clocks.max.mem,clocks.applications.graphics,persistence_mode --format=csv
+      echo; nvidia-smi -q -d POWER,CLOCK,PERFORMANCE; } >> "$OUT/gpu-info.txt" 2>&1 || true
     {
         echo "agent-state-profiler $(git -C "$ASP_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$ASP_ROOT" diff --quiet 2>/dev/null || echo ' (dirty)')"
         echo "MemoryArena $(git -C "$ASP_MEMORYARENA" rev-parse HEAD) + port.patch"
@@ -138,11 +142,11 @@ phase() {
 # Tick snapshot into progress.log every ASP_TICK_S s (default 10): what each traced
 # process is inside, vLLM/GPU, CPU% and blocked (D-state) processes of this job.
 start_sampler() {
-    "$ASP_PYTHON" -m agent_state_profiler.progress sample --port "$ASP_LLM_PORT" \
+    "$ASP_PYTHON" -m agent_state_profiler.monitor.progress sample --port "$ASP_LLM_PORT" \
         --embed-port "$ASP_EMBED_PORT" --root-pid $$ > "$OUT/progress-sampler.log" 2>&1 &
     CHILDREN+=("$!")
     # resources.jsonl: raw counters every ASP_RES_PERIOD_S s (default 1) for analysis.
-    "$ASP_PYTHON" -m agent_state_profiler.resources --port "$ASP_LLM_PORT" \
+    "$ASP_PYTHON" -m agent_state_profiler.monitor.resources --port "$ASP_LLM_PORT" \
         --embed-port "$ASP_EMBED_PORT" --root-pid $$ > "$OUT/resources-sampler.log" 2>&1 &
     CHILDREN+=("$!")
     echo "live progress: tail -f ${ASP_OUT_FINAL:-$OUT}/progress.log"
@@ -152,6 +156,18 @@ CHILDREN=()
 cleanup_children() {
     local child i wait_s=20
     nsys_window stop
+    # The adapter daemon first, while the labeler server is still up: on SIGTERM it waits up
+    # to ASP_LABELER_DRAIN_S (30) for labels in flight, then writes adapter_graph.json and
+    # adapter_stats.json (label_timing). Killed together with the servers, its last labels
+    # would fail and the output copy below could run before it has written them.
+    if [[ -n "${ADAPTER_PID:-}" ]] && kill -0 "$ADAPTER_PID" 2>/dev/null; then
+        kill "$ADAPTER_PID" 2>/dev/null || true
+        for ((i = 0; i < ${ASP_LABELER_DRAIN_S:-30} + 30; i++)); do
+            kill -0 "$ADAPTER_PID" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "$ADAPTER_PID" 2>/dev/null && echo "adapter daemon still running after drain; killing it with the servers"
+    fi
     for child in "${CHILDREN[@]}"; do kill "$child" 2>/dev/null || true; done
     # Give servers up to 20 s to exit (flush stores) before copying local state back;
     # with nsys, up to ASP_NSYS_WAIT_S (600) for it to write the report.
@@ -310,6 +326,40 @@ stage_model() {
     echo "$src"
 }
 
+# drop_model_cache DIR... : once the servers have loaded the weights to the GPU, ask the kernel
+# to drop the page cache of the model files (posix_fadvise DONTNEED; no root needed). Staging
+# and loading leave tens of GiB of model pages charged to the job's cgroup, which then sits
+# at its memory limit, and the kernel reclaims them while the run goes: that reclaim (pgscan,
+# direct reclaim stalls) lands in the measured processes. Pages a server still maps stay.
+# ASP_DROP_MODEL_CACHE=0 keeps them.
+drop_model_cache() {
+    [[ "${ASP_DROP_MODEL_CACHE:-1}" == 1 ]] || return 0
+    local cg before after
+    cg=$(awk -F: '$1 == 0 {print "/sys/fs/cgroup" $3}' /proc/self/cgroup)
+    before=$(cat "$cg/memory.current" 2>/dev/null || echo 0)
+    "$ASP_PYTHON" - "$@" <<'PY' || true
+import os, sys
+n = 0
+for d in sys.argv[1:]:
+    if not d or not os.path.isdir(d):
+        continue
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                fd = os.open(os.path.join(root, f), os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    n += 1
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+print(f'drop_model_cache: {n} files')
+PY
+    after=$(cat "$cg/memory.current" 2>/dev/null || echo 0)
+    phase "model page cache dropped: job memory $(( before / 2**30 )) -> $(( after / 2**30 )) GiB"
+}
+
 # state_dir NAME -> prints a directory for a memory backend's stores (its TMPDIR):
 # on local disk when available (copied to $OUT/NAME at exit), else $OUT/NAME.
 state_dir() {
@@ -367,7 +417,7 @@ wait_health() {  # name url pid [tries of 5 s]
 #   ASP_NSYS_GRAPH    --cuda-graph-trace: graph (default; one range per graph launch) or
 #                     node (every kernel inside CUDA graphs; much larger, more overhead)
 #   ASP_NSYS_WAIT_S   seconds to wait at teardown for nsys to write the report (600)
-# Reports: $OUT/nsys-<server>.nsys-rep; analyse with python -m agent_state_profiler.gpu_transfers.
+# Reports: $OUT/nsys-<server>.nsys-rep; analyse with python -m agent_state_profiler.analysis.gpu_transfers.
 # Meant for short runs: a full shopping session gives a large report and some overhead.
 NSYS_TARGETS=""
 NSYS_WINDOW=0
@@ -469,8 +519,53 @@ start_models() {
         wait_health LLM "http://127.0.0.1:$ASP_LLM_PORT/health" "$llm_pid" || { tail -60 "$OUT/vllm.log"; return 1; }
     fi
     wait_health embed "http://127.0.0.1:$ASP_EMBED_PORT/health" "$embed_pid" || { tail -60 "$OUT/vllm-embed.log"; return 1; }
+    start_labeler || return 1
+    drop_model_cache "$llm_model" "$embed_model" "${LABELER_MODEL_DIR:-}"
     start_adapter
     nsys_window start
+}
+
+# Run-time state labeler server (taxonomy/runtime_labeler.py). The adapter labels states while the
+# run goes with an LLM; on the agent's GPU those calls would compete with the agent and change
+# what is measured, so the labeler gets its own vLLM on a GPU the agent does not use (the
+# job asks for two; submit_slurm.sh does that unless ASP_LABELER=off). Default model: the
+# offline labeler's (ASP_LABELER_MODEL_PATH, default <models>/gpt-oss-120b), so run-time and
+# offline labels come from the same model. If the labeler cannot start (no second GPU, no
+# model, server failed) the job stops here: a run without it has no run-time taxonomy states and no
+# label_timing, which is what these runs are for. ASP_LABELER=off runs without it on purpose.
+#   ASP_LABELER=off           no labeler
+#   ASP_LABELER_GPU=N         GPU index for it (default: the second visible GPU)
+#   ASP_LABELER_BASE_URL/_MODEL  an existing server instead (nothing is started)
+start_labeler() {
+    [[ "${ASP_LABELER:-llm}" == off ]] && { phase "run-time labeler off"; return 0; }
+    [[ -n "${ASP_LABELER_BASE_URL:-}" ]] && { phase "run-time labeler: $ASP_LABELER_BASE_URL"; return 0; }
+    local gpus gpu src model port pid
+    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-}"
+    gpu="${ASP_LABELER_GPU:-${gpus[1]:-}}"
+    if [[ -z "$gpu" ]]; then
+        echo "run-time labeler: no second GPU (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}); stopping (ASP_LABELER=off to run without it)" >&2
+        return 1
+    fi
+    src="${ASP_LABELER_MODEL_PATH:-$(dirname "$ASP_LLM_MODEL")/gpt-oss-120b}"
+    [[ -f "$src/config.json" ]] || { echo "run-time labeler: model $src not found; stopping (ASP_LABELER=off to run without it)" >&2; return 1; }
+    model=$(stage_model label "$src")
+    LABELER_MODEL_DIR=$model
+    port=$(( ASP_LLM_PORT + 6 ))
+    phase "starting run-time labeler server ($(basename "$src") on GPU $gpu, port $port)"
+    CUDA_VISIBLE_DEVICES="$gpu" "$ASP_PYTHON" -m vllm.entrypoints.openai.api_server \
+        --model "$model" --served-model-name "asp-labeler/$(basename "$src")" \
+        --host 127.0.0.1 --port "$port" --gpu-memory-utilization 0.85 --max-model-len 32768 \
+        --enable-prefix-caching --reasoning-parser openai_gptoss \
+        > "$OUT/vllm-labeler.log" 2>&1 &
+    pid=$!
+    CHILDREN+=("$pid")
+    if wait_health labeler "http://127.0.0.1:$port/health" "$pid"; then
+        export ASP_LABELER_BASE_URL="http://127.0.0.1:$port/v1" ASP_LABELER_MODEL="asp-labeler/$(basename "$src")"
+    else
+        tail -30 "$OUT/vllm-labeler.log"
+        echo "run-time labeler server failed (see vllm-labeler.log); stopping (ASP_LABELER=off to run without it)" >&2
+        return 1
+    fi
 }
 
 # Real-time adapter (src/agent_state_profiler/adapter): one daemon receives every process's
@@ -485,7 +580,8 @@ start_adapter() {
     PYTHONPATH="$ASP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$ASP_PYTHON" -u -m agent_state_profiler.adapter.daemon \
         --socket "$ASP_ADAPTER_SOCKET" --out "$OUT" --backend "$mode" ${ASP_ADAPTER_LAYOUT:+--layout "$ASP_ADAPTER_LAYOUT"} \
         > "$OUT/adapter-daemon.log" 2>&1 &
-    CHILDREN+=("$!")
+    ADAPTER_PID=$!
+    CHILDREN+=("$ADAPTER_PID")
     local i
     for ((i = 0; i < 50; i++)); do [[ -S "$ASP_ADAPTER_SOCKET" ]] && break; sleep 0.2; done
     if [[ -S "$ASP_ADAPTER_SOCKET" ]]; then

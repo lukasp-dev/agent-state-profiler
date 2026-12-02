@@ -8,7 +8,7 @@
 #   bash scripts/run_physics.sh
 #   BACKENDS="bm25 mem0" PAPER=2310.20045 bash scripts/run_physics.sh
 #   bash scripts/submit_slurm.sh physics
-# Options that leave Pass E to get answers right (see memoryarena_math.py):
+# Options that leave Pass E to get answers right (see math_runner.py):
 #   THINKING=1     Qwen3 reasoning on for every call; output cap raised to ASP_LLM_MAX_TOKENS (16384)
 #   THINKING=agent Qwen3 reasoning on for the agent only (memory backends and judge off)
 #   ASP_AGENT_REASONING_EFFORT=low|medium|high   gpt-oss: the agent's reasoning effort
@@ -27,10 +27,11 @@ if [[ "$THINKING" == 1 ]]; then
     export AGENT_TEMPERATURE="${AGENT_TEMPERATURE:-0.6}"
 fi
 # Agent-only reasoning (THINKING=agent for Qwen3, ASP_AGENT_REASONING_EFFORT for gpt-oss;
-# memoryarena_math.py adds them to the agent's requests): raise the agent's output cap too.
+# math_runner.py adds them to the agent's requests): raise the agent's output cap too.
 if [[ "$THINKING" == agent || -n "${ASP_AGENT_REASONING_EFFORT:-}" ]]; then
     export ASP_LLM_MAX_TOKENS="${ASP_LLM_MAX_TOKENS:-${ASP_AGENT_MAX_TOKENS:-16384}}"
 fi
+[[ "$THINKING" == agent ]] && export ASP_AGENT_THINK_BUDGET="${ASP_AGENT_THINK_BUDGET:-8192}"   # thinking cap, then forced answer (llm_options.ThinkBudget)
 if [[ "$STEP_JUDGE" == 1 ]]; then
     export ASP_STEP_JUDGE=1 ASP_JUDGE_MODEL="$JUDGE_MODEL"
 fi
@@ -94,22 +95,22 @@ PY
 trap cleanup_children EXIT TERM INT
 start_models
 # Memory and env servers as reproduce.sh E starts them (memory/server.py, env.env_server:app),
-# with trace hooks: agent_state_profiler.services (see memory_hooks.py for the backends).
+# with trace hooks: agent_state_profiler.workloads.memoryarena.services (see memory_hooks.py for the backends).
 # Backends keep their stores in TMPDIR; they end up in $OUT/memory-state (see state_dir in lib.sh).
-ASP_MEMORY_PREIMPORT="$BACKENDS" TMPDIR="$(state_dir memory-state)" "$ASP_PYTHON" -u -m agent_state_profiler.services memory --port "$ASP_MEM_PORT" \
+ASP_MEMORY_PREIMPORT="$BACKENDS" TMPDIR="$(state_dir memory-state)" "$ASP_PYTHON" -u -m agent_state_profiler.workloads.memoryarena.services memory --port "$ASP_MEM_PORT" \
     > "$OUT/memory-server.log" 2>&1 &
 CHILDREN+=("$!")
-"$ASP_PYTHON" -u -m agent_state_profiler.services env --port "$ASP_ENV_PORT" > "$OUT/env-server.log" 2>&1 &
+"$ASP_PYTHON" -u -m agent_state_profiler.workloads.memoryarena.services env --port "$ASP_ENV_PORT" > "$OUT/env-server.log" 2>&1 &
 CHILDREN+=("$!")
 wait_health memory "http://127.0.0.1:$ASP_MEM_PORT/openapi.json" "${CHILDREN[-2]}" 60
 wait_health env "http://127.0.0.1:$ASP_ENV_PORT/openapi.json" "${CHILDREN[-1]}" 60
 
 for B in $BACKENDS; do
     echo "=== $B on $PAPER ($(date +%T))"
-    ASP_SESSION_ID="physics-$B" "$ASP_PYTHON" -u -m agent_state_profiler.memoryarena_math run -c "$OUT/configs/passE_$B.json" --paper_names "$PAPER" \
+    ASP_SESSION_ID="physics-$B" "$ASP_PYTHON" -u -m agent_state_profiler.workloads.memoryarena.math_runner run -c "$OUT/configs/passE_$B.json" --paper_names "$PAPER" \
         > "$OUT/run_math_$B.log" 2>&1 || echo "  $B failed (see run_math_$B.log)"
     echo "=== judging $B with $JUDGE_MODEL ($(date +%T))"
-    "$ASP_PYTHON" -u -m agent_state_profiler.memoryarena_math judge "$OUT/configs/passE_$B.json" \
+    "$ASP_PYTHON" -u -m agent_state_profiler.workloads.memoryarena.math_runner judge "$OUT/configs/passE_$B.json" \
         --paper_name "$PAPER" --judge_model "$JUDGE_MODEL" > "$OUT/judge_$B.log" 2>&1 \
         || echo "  judge $B reported errors (see judge_$B.log)"
 done

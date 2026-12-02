@@ -5,7 +5,7 @@
 #   ASP_SHOPPING_INPUTS=/path/to/task bash scripts/run_shopping.sh
 #   bash scripts/submit_slurm.sh shopping
 # First time: download the data and select the task with
-#   ASP_SHOPPING_INPUTS=... ASP_SHOPPING_DATA=... python -m agent_state_profiler.shopping.prepare
+#   ASP_SHOPPING_INPUTS=... ASP_SHOPPING_DATA=... python -m agent_state_profiler.workloads.shopping.prepare
 set -euo pipefail
 ASP_ROOT="${ASP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 . "$ASP_ROOT/scripts/lib.sh"
@@ -33,9 +33,10 @@ else
     mkdir -p "$(dirname "$link")" && ln -s "$ASP_SHOPPING_DATA" "$link"
 fi
 for f in task.json selected_row.json; do
-    [[ -f "$ASP_SHOPPING_INPUTS/$f" ]] || { echo "$ASP_SHOPPING_INPUTS/$f missing; run agent_state_profiler.shopping.prepare"; exit 1; }
+    [[ -f "$ASP_SHOPPING_INPUTS/$f" ]] || { echo "$ASP_SHOPPING_INPUTS/$f missing; run agent_state_profiler.workloads.shopping.prepare"; exit 1; }
 done
 export ASP_AGENT_MAX_TOKENS="${ASP_AGENT_MAX_TOKENS:-4096}"   # agent reply limit (thinking runs: 16384)
+[[ "${THINKING:-0}" == agent ]] && export ASP_AGENT_THINK_BUDGET="${ASP_AGENT_THINK_BUDGET:-8192}"   # thinking cap, then forced answer (llm_options.ThinkBudget)
 new_run_dir "shopping-${RUN_LABEL:-mem0}"
 cp "$ASP_SHOPPING_INPUTS"/{task.json,selected_row.json} "$OUT"/
 cp "$ASP_SHOPPING_INPUTS"/{official_tasks.jsonl,data_manifest.json} "$OUT"/ 2>/dev/null || true
@@ -78,13 +79,13 @@ cd "$ASP_MEMORYARENA"
 phase "starting memory + env servers"
 # Mem0 keeps its Qdrant/SQLite state in TMPDIR; it ends up in $OUT/mem0 so it can be traced
 # (on node-local disk while running when available, see setup_local_disk in lib.sh).
-TMPDIR="$(state_dir mem0)" "$ASP_PYTHON" -m agent_state_profiler.services memory --port "$ASP_MEM_PORT" > "$OUT/memory-server.log" 2>&1 &
+TMPDIR="$(state_dir mem0)" "$ASP_PYTHON" -m agent_state_profiler.workloads.memoryarena.services memory --port "$ASP_MEM_PORT" > "$OUT/memory-server.log" 2>&1 &
 CHILDREN+=("$!")
-"$ASP_PYTHON" -m agent_state_profiler.services env --port "$ASP_SHOP_ENV_PORT" > "$OUT/env-server.log" 2>&1 &
+"$ASP_PYTHON" -m agent_state_profiler.workloads.memoryarena.services env --port "$ASP_SHOP_ENV_PORT" > "$OUT/env-server.log" 2>&1 &
 CHILDREN+=("$!")
 wait_health memory "http://127.0.0.1:$ASP_MEM_PORT/openapi.json" "${CHILDREN[-2]}" 60
 wait_health env "http://127.0.0.1:$ASP_SHOP_ENV_PORT/openapi.json" "${CHILDREN[-1]}" 60
 phase "runner start"
-"$ASP_PYTHON" -m agent_state_profiler.shopping.run --config "$OUT/config.json" > "$OUT/runner.log" 2>&1
+"$ASP_PYTHON" -m agent_state_profiler.workloads.shopping.run --config "$OUT/config.json" > "$OUT/runner.log" 2>&1
 phase "runner exited"
 echo "run dir: ${ASP_OUT_FINAL:-$OUT}"

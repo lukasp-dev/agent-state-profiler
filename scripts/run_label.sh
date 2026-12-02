@@ -1,5 +1,5 @@
 #!/bin/bash
-# Label the state segments of finished runs with the taxonomy (label_states.py), on a GPU job.
+# Label the state segments of finished runs with the taxonomy (offline_labeler.py), on a GPU job.
 # Starts the LLM server, labels every unique segment of each run in LABEL_RUNS (labels are
 # cached per prompt version, so re-running only labels what is new), then writes a blind
 # review sample per run.
@@ -17,6 +17,7 @@ new_run_dir "label-${RUN_LABEL:-$(basename "$ASP_LLM_MODEL")}"
 printf '%s\n' $LABEL_RUNS > "$OUT/label_runs.txt"
 
 trap cleanup_children EXIT TERM INT
+export ASP_LABELER=off   # labels offline; no run-time labeler (it would need a second GPU)
 start_models
 export PYTHONPATH="$ASP_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 extra=()
@@ -24,13 +25,13 @@ extra=()
 for r in $LABEL_RUNS; do
     name=$(basename "$r")
     phase "labeling $name"
-    "$ASP_PYTHON" -u -m agent_state_profiler.label_states "$r" label \
+    "$ASP_PYTHON" -u -m agent_state_profiler.taxonomy.offline_labeler "$r" label \
         --base-url "http://127.0.0.1:$ASP_LLM_PORT/v1" --model "$ASP_LLM_NAME" \
         ${LABEL_LIMIT:+--limit "$LABEL_LIMIT"} "${extra[@]}" > "$OUT/label_$name.log" 2>&1 \
         || echo "labeling $name failed (see label_$name.log)"
     tail -2 "$OUT/label_$name.log" | sed "s/^/$name: /" | tee -a "$OUT/summary.txt"
     if (( ${REVIEW_N:-100} > 0 )); then
-        "$ASP_PYTHON" -m agent_state_profiler.label_states "$r" review-sample --n "${REVIEW_N:-100}" \
+        "$ASP_PYTHON" -m agent_state_profiler.taxonomy.offline_labeler "$r" review-sample --n "${REVIEW_N:-100}" \
             --out "$OUT/review_$name.csv" >> "$OUT/summary.txt" 2>&1 || true
     fi
 done

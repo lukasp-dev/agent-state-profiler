@@ -1,7 +1,7 @@
 #!/bin/bash
 # Fetch the benchmarks at their pinned commits:
 #   MemoryArena + the paper port (patches/memoryarena/port.patch)
-#   AMA-Bench, unmodified (its extra memory methods live in src/agent_state_profiler/ama_bench)
+#   AMA-Bench, unmodified (its extra memory methods live in src/agent_state_profiler/workloads/ama_bench)
 # Safe to re-run: an already-patched checkout is verified, not patched twice.
 #   bash scripts/setup.sh            # uses third_party/*
 #   ASP_MEMORYARENA=/path ASP_AMA_BENCH=/path bash scripts/setup.sh

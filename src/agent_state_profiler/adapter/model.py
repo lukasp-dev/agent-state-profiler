@@ -40,7 +40,7 @@ class Relation:
 @dataclass
 class Hints:
     """The descriptor the OS receives for one state (see hints.py for values and bits)."""
-    cls: str = 'Unknown'             # Semantic / Episodic / Procedural / Execution / Persona / Unknown
+    taxonomy_state: str = 'Unknown'             # Semantic / Episodic / Procedural / Execution / Persona / Unknown
     location: str = 'internal'       # internal / external
     volatile: bool = False
     expected_reuse: str = 'unknown'  # next_turn / in_task / later_task / none / unknown
@@ -70,6 +70,11 @@ class StateObject:
     write_cost_s: Optional[float] = None  # share of the action that wrote the current content
     write_tokens: Optional[int] = None
     flags: set = field(default_factory=set)   # read, retrieved, included, ... (policy inputs)
+    taxonomy_src: Optional[str] = None           # fixed / label / mix (Adapter._write_taxonomy_state)
+    taxonomy_ns: Optional[int] = None            # when its taxonomy state was last written
+    label_ns: Optional[int] = None            # when the run-time labeler labeled it
+    first_use_ns: Optional[int] = None        # first READ or inclusion into a container
+    taxonomy_info: Optional[dict] = None         # label details (runtime_labeler.py)
 
     def to_dict(self):
         d = asdict(self)
