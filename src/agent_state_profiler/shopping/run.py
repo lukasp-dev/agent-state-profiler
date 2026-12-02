@@ -4,6 +4,7 @@ from pathlib import Path
 from agent_state_profiler.paths import arena, REPO_ROOT
 from agent_state_profiler.trace import event,observe,install_llm_observer,episode_locals
 ARENA=arena()
+os.environ.setdefault('ASP_PROC','runner')
 sys.path.insert(0,str(ARENA))
 # Child processes (the WebShop launcher) must import this package too.
 os.environ['PYTHONPATH']=str(REPO_ROOT/'src')+os.pathsep+os.environ.get('PYTHONPATH','')
@@ -11,11 +12,14 @@ import run_shopping as runner
 from agent.webshop import WebShopAgent
 from env.env_client import EnvironmentClient
 from memory.client import MemoryClient
-install_llm_observer()
+from agent_state_profiler import state_trace as st
+install_llm_observer(around=st.around_runner_llm)
+from agent_state_profiler.llm_options import install_agent_options
+install_agent_options()   # the runner's only LLM calls are the agent's
 observe(WebShopAgent,'act_with_messages','agent.generate_action')
 observe(WebShopAgent,'record_turn','agent.retain_turn')
 observe(EnvironmentClient,'_post','environment.http')
-observe(MemoryClient,'_post','memory.http')
+observe(MemoryClient,'_post','memory.http',around=st.around_runner_memory_post)
 old_episode=runner.run_episode
 @functools.wraps(old_episode)
 def episode(*args,**kwargs):

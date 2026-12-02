@@ -19,7 +19,11 @@ AMA = Path(os.environ.get("ASP_AMA_BENCH", REPO_ROOT / "third_party" / "AMA-Benc
 
 
 def _install_hooks() -> None:
-    install_llm_observer()
+    from agent_state_profiler import state_trace as st
+
+    install_llm_observer(around=st.around_runner_llm)
+    from agent_state_profiler.llm_options import install_agent_options
+    install_agent_options()
     from src.memory_interface import MemoryQAInterface
     from src.model_client import ModelClient
 
@@ -30,7 +34,7 @@ def _install_hooks() -> None:
     from agent_state_profiler.ama_bench import memory_server_method
 
     for cls in memory_server_method.CLASSES.values():
-        observe(cls, "_post", "memory.http")
+        observe(cls, "_post", "memory.http", around=st.around_runner_memory_post)
 
 
 def main() -> None:

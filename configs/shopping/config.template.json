@@ -1,9 +1,9 @@
 {
   "task_name": "shopping",
   "agent": {
-    "model_name": "Qwen/Qwen3-32B",
+    "model_name": "${ASP_LLM_NAME}",
     "temperature": 0,
-    "max_tokens": 4096,
+    "max_tokens": ${ASP_AGENT_MAX_TOKENS},
     "backend": "openai",
     "api_key": "local-placeholder",
     "base_url": "http://127.0.0.1:${ASP_LLM_PORT}/v1"
@@ -14,7 +14,7 @@
     "server_url": "http://127.0.0.1:${ASP_MEM_PORT}",
     "timeout": 1800,
     "init_kwargs": {
-      "llm_model": "Qwen/Qwen3-32B",
+      "llm_model": "${ASP_LLM_NAME}",
       "llm_base_url": "http://127.0.0.1:${ASP_LLM_PORT}/v1",
       "llm_api_key": "local-placeholder",
       "embedding_cfg": {

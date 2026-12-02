@@ -7,6 +7,9 @@ exactly ``python run_math.py ...`` / the offline judge.
     python -m agent_state_profiler.memoryarena_math run   -c CONFIG --paper_names P
     python -m agent_state_profiler.memoryarena_math judge CONFIG --paper_name P --judge_model M
 
+The run is traced like the other workloads (trace-<pid>.jsonl in ASP_OUT): LLM calls,
+memory-server and env-server HTTP calls, session start/end; ASP_SESSION_ID names it.
+
 Environment options:
   ASP_LLM_MAX_TOKENS=N   raise the agent's output cap (hard-coded 4096 in agent/math.py);
                          needed when the model thinks before answering.
@@ -15,7 +18,8 @@ Environment options:
                          With memory.judge_result_in_memory=true in the config, the
                          verdict (CORRECT/INCORRECT) is written into memory with the
                          subtask, so later subtasks know which earlier answers failed.
-  ASP_JUDGE_MODEL=NAME   model for ASP_STEP_JUDGE (default Qwen/Qwen3-32B).
+  ASP_JUDGE_MODEL=NAME   model for ASP_STEP_JUDGE (default ASP_LLM_NAME, else Qwen/Qwen3-32B).
+  THINKING=agent / ASP_AGENT_REASONING_EFFORT   agent-only reasoning (llm_options.py).
   ASP_JUDGE_NO_THINK=1   ask the judge for a direct yes/no (Qwen3 enable_thinking=False).
 """
 import functools
@@ -64,7 +68,7 @@ def _patch_step_judge() -> None:
     from env.env_client import EnvironmentClient
     from env.env_systems.formal_reasoning_env.eval_math_judgements import _judge_one
 
-    judge_model = os.environ.get("ASP_JUDGE_MODEL", "Qwen/Qwen3-32B")
+    judge_model = os.environ.get("ASP_JUDGE_MODEL") or os.environ.get("ASP_LLM_NAME", "Qwen/Qwen3-32B")
     client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"), base_url=os.environ.get("OPENAI_BASE_URL"))
     original = EnvironmentClient.step
 
@@ -97,8 +101,42 @@ def main() -> None:
     _patch_openai()
     if mode == "run":
         _patch_step_judge()
+        os.environ.setdefault("ASP_PROC", "runner")
+        from agent_state_profiler.trace import event, install_llm_observer, observe
+        from env.env_client import EnvironmentClient
+        from memory.client import MemoryClient
+
+        from agent_state_profiler import state_trace as st
+
+        install_llm_observer(around=st.around_runner_llm)
+        from agent_state_profiler.llm_options import install_agent_options
+
+        def _not_judge(kw):
+            m = kw.get("messages") or []
+            return not (m and m[0].get("content") == JUDGE_SYSTEM)
+
+        install_agent_options(is_agent=_not_judge)
+        observe(MemoryClient, "_post", "memory.http", around=st.around_runner_memory_post)
+        observe(EnvironmentClient, "_post", "environment.http")
+        # task boundaries: run_math.py submits each subtask's answer with one env step
+        _step, _n = EnvironmentClient.step, [0]
+
+        @functools.wraps(_step)
+        def step(self, *a, **kw):
+            try:
+                return _step(self, *a, **kw)
+            finally:
+                _n[0] += 1
+                event("episode_end", step=_n[0], definition="subtask answered (env step)")
+        EnvironmentClient.step = step
         sys.argv = [str(ARENA / "run_math.py"), *rest]
-        runpy.run_path(str(ARENA / "run_math.py"), run_name="__main__")
+        event("session_start", definition="MemoryArena formal reasoning (run_math.py)", command=rest)
+        try:
+            runpy.run_path(str(ARENA / "run_math.py"), run_name="__main__")
+        except BaseException as e:
+            event("session_end", status="error", error=f"{type(e).__name__}: {e}")
+            raise
+        event("session_end", status="runner_returned")
     else:
         module = "env.env_systems.formal_reasoning_env.eval_math_judgements"
         sys.argv = [module, *rest]

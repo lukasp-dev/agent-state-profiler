@@ -1,0 +1,36 @@
+{
+  "_comment": "Read by agent_state_profiler.state_graph. Two axes. Function (what it is): one of 'classes', assigned per state by content (class_by_state, from label_states.py), never by backend; 'objects' only fixes kinds whose class follows from their definition. Values: a class | by_content | composite (mix of the states it contains). Location (who holds it): 'external' for objects that are the external world itself (external_objects: files, browser/page, DB, GPU objects; env adapter, planned), else 'internal' (held by the agent). 'volatile' is a third, per-segment attribute from the labeler.",
+  "classes": [
+    "Semantic",
+    "Episodic",
+    "Procedural",
+    "Execution",
+    "Persona"
+  ],
+  "objects": {
+    "letta.core_block.persona": "Persona",
+    "letta.core_block.human": "Persona",
+    "hipporag.graph": "Semantic",
+    "runner.memory_chunk": "by_content",
+    "memory.input_piece": "by_content",
+    "runner.llm_completion": "Execution",
+    "mem0.memory": "by_content",
+    "letta.in_context_message": "by_content",
+    "letta.archival_passage": "by_content",
+    "hipporag.chunk": "by_content",
+    "hipporag.entity": "by_content",
+    "hipporag.fact": "by_content",
+    "runner.llm_prompt": "composite",
+    "runner.memory_context": "composite",
+    "letta.system_message": "composite",
+    "webshop.session": "Execution",
+    "env.task_state": "Execution",
+    "webshop.catalog": "Semantic"
+  },
+  "class_by_state": {},
+  "external_objects": [
+    "webshop.session",
+    "webshop.catalog",
+    "env.task_state"
+  ]
+}

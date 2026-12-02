@@ -7,8 +7,18 @@ config that names this module gets the hooks without any change to MemoryArena:
 
 The process inherits PYTHONPATH from the runner, which adds this package's src/.
 """
-from agent_state_profiler.trace import observe
-from env.env_systems.web_shopping_env.runtime.service import launch_lite
+import os
+
+# ASP_WEBSHOP_SEARCH_ROOT: a node-local copy of the Lucene search index (run_shopping.sh).
+# The index is memory-mapped; page-faulting it in from a cold network filesystem (Lustre)
+# stalled the first search for 20+ minutes. MemoryArena's run_shopping.py hard-codes
+# MEMORYARENA_WEBSHOP_SEARCH_ROOT for this process, so override it here, before the
+# WebShop modules read it.
+if os.environ.get("ASP_WEBSHOP_SEARCH_ROOT"):
+    os.environ["MEMORYARENA_WEBSHOP_SEARCH_ROOT"] = os.environ["ASP_WEBSHOP_SEARCH_ROOT"]
+
+from agent_state_profiler.trace import observe  # noqa: E402
+from env.env_systems.web_shopping_env.runtime.service import launch_lite  # noqa: E402
 
 for _method in ["create", "reset", "step", "close"]:
     observe(launch_lite.WebshopEnvServerLite, _method, "webshop.runtime." + _method, include_self=True)

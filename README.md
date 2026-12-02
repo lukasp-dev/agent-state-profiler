@@ -5,9 +5,15 @@ benchmarks (MemoryArena, AMA-Bench) with real memory backends (Mem0, MemGPT/Lett
 HippoRAG2, BM25, long context, …) against locally served models. Then it records which logical state each action
 creates, reads and updates, and which process runs that action.
 
-Output per run: a time-ordered trace (`trace-*.jsonl`), an Action–State graph
-(`graph.json`, `graph.mmd`, `actions.csv`), state snapshots, and a report.
-MemoryArena's own per-phase timings (`metric.json`) and results are also kept.
+It also records where the time and the machine's resources go: LLM compute (vLLM queue /
+prefill / decode per call), memory retrieval, update and summarization per backend,
+IPC between processes, queueing and idle time, memory footprint, page faults, reclaim
+and storage I/O, and optionally GPU kernels and host-device copies with Nsight Systems.
+
+Output per run: a time-ordered trace (`trace-*.jsonl`), resource samples
+(`resources.jsonl`), an Action–State graph (`graph.json`, `graph.mmd`, `actions.csv`),
+state snapshots, and a report. MemoryArena's own per-phase timings (`metric.json`) and
+results are also kept.
 
 ## Setup
 
@@ -60,6 +66,32 @@ model is Qwen3-Embedding-0.6B instead of 4B. AMA-Bench's paper results for
 Mem0, MemGPT, HippoRAG2 and MemoRAG came from the authors' own implementations,
 which are not public, so our numbers for those methods can differ from theirs.
 
+## Profiling
+
+Analysis runs offline on a finished run directory (no GPU needed):
+
+| Command | Answers |
+| --- | --- |
+| `python -m agent_state_profiler.breakdown <run>` | Is the instrumentation complete? Time per category, resources per process group. |
+| `python -m agent_state_profiler.critical_path <run>` | Where does the agent's wall time go, across processes? What does it wait on, how idle is each server, where is queueing? |
+| `python -m agent_state_profiler.event_cost <run> [--op letta.summarize]` | For each event (a summarization, a memory update, ...): why it happened, how long it took, what it used meanwhile, what it changed. |
+| `python -m agent_state_profiler.gpu_transfers <run>` | With `ASP_NSYS=1`: GPU busy time and H2D / D2H copies per LLM call. |
+
+Example output (`event_cost`, one Letta context summarization; illustrative values):
+
+```text
+--- letta.summarize 9.00s at +6s  [agent blocked]
+  why    runner:memory.http > memory:memory.retrieval.letta > letta.agent.step > letta.agent.inner_step > letta.agent.llm > letta.summarize
+         reason=LLM reply tokens exceeded the context window, reply_total_tokens=9100, context_window=8192, episode_step=3, turn=2
+  time   llm.memory.summarize.decode 4.50s, llm.memory.summarize.prefill 3.00s, letta.summarize 1.00s, ...
+  llm    calls 1, prompt_tokens 7000, completion_tokens 600, vllm_queue_s 0.2, vllm_prefill_s 3, vllm_decode_s 4.5
+  effect {"before": {"messages": 40, "tokens": 9100}, "after": {"messages": 6, "tokens": 1900}, ...}
+```
+
+What each file and field means, the operation names per backend, the attribution rules
+and the limits (no kernel event tracing without privileges; 1 s resource samples) are in
+[docs/profiling.md](docs/profiling.md).
+
 ## Layout
 
 ```text
@@ -67,14 +99,18 @@ third_party/MemoryArena/       upstream MemoryArena (submodule, pinned)
 third_party/AMA-Bench/         upstream AMA-Bench (submodule, pinned, unmodified)
 patches/memoryarena/port.patch paper port, applied by scripts/setup.sh
 src/agent_state_profiler/      trace hooks, hooked service launchers, shopping runner + graph export
+  trace.py                     action spans, cross-process links, per-call vLLM counters
+  memory_hooks.py              memory-server hooks for every backend (Mem0, Letta, HippoRAG internals)
+  resources.py                 resource sampler (resources.jsonl)
+  breakdown.py, critical_path.py, event_cost.py, gpu_transfers.py   offline analysis
   ama_bench/                   extra AMA-Bench methods on the shared memory server, traced runner
 scripts/                       setup, run_physics.sh, run_shopping.sh, run_ama_bench.sh, submit_slurm.sh
 configs/                       site.example.env, shopping config template
-docs/                          design notes
+docs/                          profiling.md (outputs and analysis), design notes
 ```
 
 The tracing hooks wrap MemoryArena's classes at run time. `services.py`
-starts the memory and env servers with them installed. `webshop_lite.py` is
+starts the memory and env servers with them installed (all three workloads). `webshop_lite.py` is
 named as the WebShop launch module in the run config. MemoryArena itself
 carries no changes beyond `port.patch`.
 

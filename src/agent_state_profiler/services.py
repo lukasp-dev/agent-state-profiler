@@ -4,10 +4,11 @@
     python -m agent_state_profiler.services env --port 18005
 """
 import argparse
+import os
 import sys
 
 from agent_state_profiler.paths import arena
-from agent_state_profiler.trace import install_llm_observer, observe
+from agent_state_profiler.trace import RemoteActionMiddleware, install_llm_observer, observe
 
 ARENA = arena()
 sys.path.insert(0, str(ARENA))
@@ -20,20 +21,18 @@ def memory(port: int) -> None:
     vendor = ARENA / "memory/memory_systems/_vendor"
     sys.path.insert(0, str(vendor))
     import mem0
-    from mem0.embeddings.openai import OpenAIEmbedding
-    from mem0.memory.main import Memory
-    from mem0.vector_stores.qdrant import Qdrant
 
     assert mem0.__file__.startswith(str(vendor)), mem0.__file__
-    for method in ["insert", "update", "search", "get", "delete"]:
-        observe(Qdrant, method, "qdrant." + method)
-    # Label kept as embedding.local for export compatibility (served by local vLLM).
-    observe(OpenAIEmbedding, "embed", "embedding.local")
-    for method in ["add", "search", "_add_to_vector_store"]:
-        observe(Memory, method, "mem0." + method)
     import server
     import uvicorn
 
+    # Hooks per backend, installed when the server first constructs it (memory_hooks.py);
+    # ASP_MEMORY_PREIMPORT backends are imported here, before the port is bound.
+    from agent_state_profiler import memory_hooks
+
+    memory_hooks.install(server)
+
+    server.app.add_middleware(RemoteActionMiddleware)
     uvicorn.run(server.app, host="127.0.0.1", port=port)
 
 
@@ -42,10 +41,13 @@ def env(port: int) -> None:
     from env.env_server import app
     # The environment server keeps purchase tracking; the authoritative page/catalog
     # state lives in the separate WebShop process (see agent_state_profiler.webshop_lite).
-    from env.env_systems.web_shopping_env.webshop_plus_client import WebshopPlusEnvClient
-
-    for method in ["reset", "step"]:
+    try:    # shopping only; the physics env server serves formal-reasoning envs
+        from env.env_systems.web_shopping_env.webshop_plus_client import WebshopPlusEnvClient
+    except ImportError:
+        WebshopPlusEnvClient = None
+    for method in ["reset", "step"] if WebshopPlusEnvClient else []:
         observe(WebshopPlusEnvClient, method, "webshop." + method, include_self=True)
+    app.add_middleware(RemoteActionMiddleware)
     uvicorn.run(app, host="127.0.0.1", port=port)
 
 
@@ -54,7 +56,13 @@ def main() -> None:
     parser.add_argument("service", choices=["memory", "env"])
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()
+    os.environ.setdefault("ASP_PROC", args.service[:6])
     install_llm_observer()
+    if args.service == "memory":
+        from agent_state_profiler.llm_options import install_memory_options
+        opts = install_memory_options()
+        if opts:
+            print(f"memory LLM options: {opts}", flush=True)
     {"memory": memory, "env": env}[args.service](args.port)
 
 

@@ -9,7 +9,9 @@
 #                      mem0 memgpt(=Letta) hipporag2 memorag server-bm25 server-longcontext
 # Model setup follows AMA-Bench's: Qwen3-32B with its default template (thinking on,
 # reasoning stripped from answers by AMA-Bench), 32000 context, 8192 output tokens,
-# temperature 0, Qwen3-32B as judge. Differences: FP8 weights, and the embedding
+# temperature 0, the same model as judge. Other models: submit_slurm.sh ama-bench --model
+# NAME; the context stays AMA-Bench's 32000 (ASP_AMA_MAX_MODEL_LEN to change it) and, for
+# gpt-oss, ASP_AGENT_REASONING_EFFORT applies to every call (answers and judge). Differences: FP8 weights, and the embedding
 # model is Qwen3-Embedding-0.6B (AMA-Bench's embedding method uses the 4B one).
 # Episode selection (pick one): EPISODE_IDS=1,2,3 | SAMPLES=N | DOMAINS=a,b
 set -euo pipefail
@@ -42,6 +44,9 @@ fi
 new_run_dir "ama-bench-${METHOD}${RUN_LABEL:+-$RUN_LABEL}"
 mkdir -p "$OUT/configs" "$OUT/results"
 export ASP_SESSION_ID="ama-bench-$METHOD"
+# AMA-Bench's own context and template, whatever the model preset says
+export ASP_MAX_MODEL_LEN="${ASP_AMA_MAX_MODEL_LEN:-32000}"
+[[ "$ASP_LLM_FAMILY" == qwen3 ]] && export THINKING=raw
 
 # Model, judge and method configs in AMA-Bench's own format, pointing at our servers.
 "$ASP_PYTHON" - "$OUT" "$METHOD" "$AMA" <<'PY'
@@ -52,9 +57,10 @@ llm_url = f"http://127.0.0.1:{env['ASP_LLM_PORT']}/v1"
 emb_url = f"http://127.0.0.1:{env['ASP_EMBED_PORT']}/v1"
 
 def llm_config(max_response_len):
-    return {"provider": "vllm", "model": "Qwen/Qwen3-32B", "vllm_host": "127.0.0.1",
-            "vllm_port": int(env["ASP_LLM_PORT"]), "timeout": 600, "max_model_len": 32000,
-            "vllm_launch": {"max_model_len": 32000, "max_response_len": max_response_len}}
+    n = int(env["ASP_MAX_MODEL_LEN"])
+    return {"provider": "vllm", "model": env["ASP_LLM_NAME"], "vllm_host": "127.0.0.1",
+            "vllm_port": int(env["ASP_LLM_PORT"]), "timeout": 600, "max_model_len": n,
+            "vllm_launch": {"max_model_len": n, "max_response_len": max_response_len}}
 
 yaml.safe_dump(llm_config(8192), open(f"{out}/configs/llm.yaml", "w"))      # configs/qwen3-32B.yaml
 yaml.safe_dump(llm_config(4096), open(f"{out}/configs/judge.yaml", "w"))    # configs/llm_judge.yaml
@@ -66,7 +72,7 @@ if method in ("bm25", "embedding"):
     json.dump(cfg, open(f"{out}/configs/method.json", "w"), indent=2)
 elif method == "ama_agent":
     cfg = yaml.safe_load(open(f"{ama}/configs/ama_agent.yaml"))
-    cfg["model"], cfg["base_url"] = "Qwen/Qwen3-32B", llm_url
+    cfg["model"], cfg["base_url"] = env["ASP_LLM_NAME"], llm_url
     if cfg.get("embedding_engine"):
         cfg["embedding_engine"].update(model_name="Qwen/Qwen3-Embedding-0.6B", base_url=emb_url,
                                        port=int(env["ASP_EMBED_PORT"]), auto_launch=False)
@@ -75,7 +81,7 @@ elif method == "ama_agent":
 # Memory-server backends: same constructor kwargs as the MemoryArena physics configs.
 embedding_cfg = {"embedding_model": "Qwen/Qwen3-Embedding-0.6B", "embedding_base_url": emb_url,
                  "embedding_api_key_env": "OPENAI_API_KEY", "embedding_dim": 1024}
-llm_kw = {"llm_model": "Qwen/Qwen3-32B", "llm_base_url": llm_url, "llm_api_key": "local-placeholder"}
+llm_kw = {"llm_model": env["ASP_LLM_NAME"], "llm_base_url": llm_url, "llm_api_key": "local-placeholder"}
 INIT = {"mem0": {"chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
         "memgpt": {"letta_mode": "chat", "chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
         "hipporag2": {"chunk_size_tokens": 4096, "embedding_cfg": embedding_cfg, **llm_kw},
@@ -84,7 +90,9 @@ init = INIT.get(method)
 if init is not None:
     json.dump(init, open(f"{out}/configs/memory_init_kwargs.json", "w"), indent=2)
 json.dump({"workload": "AMA-Bench", "subset": env.get("SUBSET", "openend"), "method": method,
-           "llm": "Qwen3-32B-FP8, default Qwen3 template (thinking on)", "judge": "Qwen3-32B",
+           "llm": f"{os.path.basename(env['ASP_LLM_MODEL'])} (served as {env['ASP_LLM_NAME']}, THINKING={env.get('THINKING')}, "
+                  f"reasoning_effort={env.get('ASP_AGENT_REASONING_EFFORT')}, max-model-len {env['ASP_MAX_MODEL_LEN']})",
+           "judge": env["ASP_LLM_NAME"],
            "embedding": "Qwen3-Embedding-0.6B", "episode_ids": env.get("EPISODE_IDS"),
            "samples": env.get("SAMPLES"), "domains": env.get("DOMAINS"),
            "slurm_job_id": env.get("SLURM_JOB_ID"), "vllm_tp": env["ASP_VLLM_TP"]},
@@ -92,11 +100,11 @@ json.dump({"workload": "AMA-Bench", "subset": env.get("SUBSET", "openend"), "met
 PY
 
 trap cleanup_children EXIT TERM INT
-THINKING=raw ASP_MAX_MODEL_LEN=32000 start_models
+start_models
 if (( NEEDS_MEMORY_SERVER )); then
     export ASP_MEMORY_INIT_KWARGS="$(cat "$OUT/configs/memory_init_kwargs.json")"
-    mkdir -p "$OUT/memory-state"
-    (cd "$ASP_MEMORYARENA" && TMPDIR="$OUT/memory-state" PYTHONPATH="$ASP_ROOT/src:$ASP_MEMORYARENA" \
+    mem_state="$(state_dir memory-state)"
+    (cd "$ASP_MEMORYARENA" && TMPDIR="$mem_state" PYTHONPATH="$ASP_ROOT/src:$ASP_MEMORYARENA" \
         "$ASP_PYTHON" -m agent_state_profiler.services memory --port "$ASP_MEM_PORT") > "$OUT/memory-server.log" 2>&1 &
     CHILDREN+=("$!")
     wait_health memory "http://127.0.0.1:$ASP_MEM_PORT/openapi.json" "${CHILDREN[-1]}" 60
@@ -114,4 +122,4 @@ args=(--llm-server vllm --llm-config "$OUT/configs/llm.yaml" --subset "$SUBSET" 
 PYTHONPATH="$ASP_ROOT/src" "$ASP_PYTHON" -u -m agent_state_profiler.ama_bench.run "${args[@]}" \
     > "$OUT/ama-bench.log" 2>&1 || { echo "AMA-Bench failed (see ama-bench.log)"; tail -30 "$OUT/ama-bench.log"; exit 1; }
 tail -40 "$OUT/ama-bench.log" | tee "$OUT/summary.txt"
-echo "run dir: $OUT"
+echo "run dir: ${ASP_OUT_FINAL:-$OUT}"
