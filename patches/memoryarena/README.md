@@ -18,7 +18,7 @@ memory system's algorithm.
 `scripts/setup.sh` applies it and refuses to run on a checkout that differs
 from upstream + this patch. agent-state-profiler carries **no other changes to
 MemoryArena**: its tracing hooks are installed from outside, by
-`agent_state_profiler.services` and `agent_state_profiler.webshop_lite`.
+`agent_state_profiler.workloads.memoryarena.services` and `agent_state_profiler.workloads.memoryarena.webshop_lite`.
 
 To update: copy the new `port.patch`, update the commit and checksum here and
 in `scripts/setup.sh`, and move the submodule if the patch's base changed.

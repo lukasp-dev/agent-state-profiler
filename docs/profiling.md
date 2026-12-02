@@ -103,7 +103,7 @@ The sampler costs about 0.4 % of one core.
 
 ```bash
 ASP_NSYS=1 bash scripts/submit_slurm.sh shopping
-python -m agent_state_profiler.gpu_transfers <run dir>
+python -m agent_state_profiler.analysis.gpu_transfers <run dir>
 ```
 
 The vLLM server runs under `nsys profile`. Capture starts when the model servers are
@@ -120,7 +120,7 @@ the run and nsys adds overhead to the profiled server.
 ### `breakdown` — sanity checks and per-category totals
 
 ```bash
-python -m agent_state_profiler.breakdown <run dir>
+python -m agent_state_profiler.analysis.breakdown <run dir>
 ```
 
 Checks first (events without `mono_ns`, server actions whose caller is missing, LLM
@@ -133,7 +133,7 @@ cgroup reclaim over the session.
 ### `critical_path` — where the agent's time goes
 
 ```bash
-python -m agent_state_profiler.critical_path <run dir>
+python -m agent_state_profiler.analysis.critical_path <run dir>
 ```
 
 The runner's session is the critical path. Every instant of it is attributed to one leaf,
@@ -160,8 +160,8 @@ and fault / I/O counters split pro rata over the leaves.
 ### `event_cost` — why an event happened and what it cost
 
 ```bash
-python -m agent_state_profiler.event_cost <run dir>                       # default events
-python -m agent_state_profiler.event_cost <run dir> --op letta.summarize --top 10
+python -m agent_state_profiler.analysis.event_cost <run dir>                       # default events
+python -m agent_state_profiler.analysis.event_cost <run dir> --op letta.summarize --top 10
 ```
 
 For each occurrence of an event (default: `letta.summarize`, `memory.update.*`,
@@ -181,7 +181,7 @@ Then per operation: count, total, share of session, mean / p50 / p90 / max, toke
 ### `gpu_transfers` — GPU work per LLM call (nsys runs)
 
 ```bash
-python -m agent_state_profiler.gpu_transfers <run dir>
+python -m agent_state_profiler.analysis.gpu_transfers <run dir>
 ```
 
 GPU busy time (kernels, graph launches, copies, memsets), memcpy count / bytes / time per
@@ -199,12 +199,12 @@ spent outside the GPU), H2D / D2H bytes, summed per caller (agent, memory server
 - Runs with speculative decoding (MTP) change the LLM share of every breakdown; state the
   setting with any reported fraction.
 
-## State graph and state classes
+## State graph and taxonomy states
 
 The action spans say what ran and what it cost; the state layer says which logical state
 each action created, read, updated or deleted, so costs can be reported per kind of state.
 
-### Recording (`state_trace.py`, attached by `memory_hooks.py` and the runners)
+### Recording (`state_access.py`, attached by `memory_hooks.py` and the runners)
 
 `state_access` events (one per access):
 
@@ -214,7 +214,7 @@ each action created, read, updated or deleted, so costs can be reported per kind
 | `access` | CREATE / READ / UPDATE / DELETE (for a context window, DELETE = evicted from it) |
 | `state_id` | the backend's own id where it has one (Mem0 memory, Letta message / block / passage), else a content hash (HippoRAG ids, chunks `chunk:<md5>`) |
 | `object` | object kind, e.g. `runner.memory_chunk`, `mem0.memory`, `letta.in_context_message`, `hipporag.fact` |
-| `native_type` | the backend's own category (Letta tier, HippoRAG store, MIRIX table); a signal, never the class |
+| `native_type` | the backend's own category (Letta tier, HippoRAG store, MIRIX table); a signal, never the taxonomy state |
 | `size`, `location` | bytes / tokens; where it lives |
 
 `state_derive` events link a state to its sources: COPY_OF (same content in another store),
@@ -228,9 +228,9 @@ Hooked: Mem0 add / search; Letta turns (in-context messages and core blocks read
 evicted, edited), summarization, archival insert / search; HippoRAG index (new chunks,
 entities, facts, graph growth), retrieve, rerank; the runner's memory requests and LLM calls.
 
-### Classes
+### Taxonomy states
 
-Two axes and one attribute (configs/state_classes.json):
+Two axes and one attribute (configs/taxonomy/kind_taxonomy_states.json):
 
 | | Values | Assigned by |
 | --- | --- | --- |
@@ -238,28 +238,28 @@ Two axes and one attribute (configs/state_classes.json):
 | location | internal (held by the agent) / external (the world itself: files, page, DB, GPU objects) | object kind (`external_objects`) |
 | volatile | the unit holds values the world can change (price, stock, result lists) | the labeler, per segment |
 
-A class never comes from the backend or the storage location. Copies (COPY_OF) share their
-source's label; composite states (prompts, memory contexts) get a class mix of what they
+A taxonomy state never comes from the backend or the storage location. Copies (COPY_OF) share their
+source's label; composite states (prompts, memory contexts) get a taxonomy state mix of what they
 contain, weighted by bytes.
 
-### Labeling (`segments.py`, `label_states.py`)
+### Labeling (`segments.py`, `offline_labeler.py`)
 
 Chunks are split into segments (instruction / action / observation, then rules, goal,
 options, each search result, status); a segment's logical id is its normalized content, so a
 rule repeated in every step is one logical segment with many physical copies. Each unique
-segment is labeled once by an LLM with `configs/state_label_prompt.md` (temperature 0;
+segment is labeled once by an LLM with `configs/taxonomy/label_prompt.md` (temperature 0;
 labels are tied to the prompt's hash). A stratified, blind sample is labeled by a person and
 the agreement (accuracy, Cohen's kappa, confusion matrix, volatile agreement) is reported.
 
 ```bash
-python -m agent_state_profiler.label_states <run> stats
-python -m agent_state_profiler.label_states <run> label --base-url http://127.0.0.1:<port>/v1
-python -m agent_state_profiler.label_states <run> review-sample --n 100 --out review.csv
-python -m agent_state_profiler.label_states <run> agreement review.csv
-python -m agent_state_profiler.state_graph <run>
+python -m agent_state_profiler.taxonomy.offline_labeler <run> stats
+python -m agent_state_profiler.taxonomy.offline_labeler <run> label --base-url http://127.0.0.1:<port>/v1
+python -m agent_state_profiler.taxonomy.offline_labeler <run> review-sample --n 100 --out review.csv
+python -m agent_state_profiler.taxonomy.offline_labeler <run> agreement review.csv
+python -m agent_state_profiler.analysis.state_graph <run>
 ```
 
-`state_graph` reports, per object kind, per class and per class x location: states, accesses
+`state_graph` reports, per object kind, per taxonomy state and per taxonomy state x location: states, accesses
 by type, lifetime, reads per state, reuse interval, size, cost (time of the actions that
-touched the states, split equally among the states each action touched), and per class the
+touched the states, split equally among the states each action touched), and per taxonomy state the
 unique / physical segment counts and duplication factor.

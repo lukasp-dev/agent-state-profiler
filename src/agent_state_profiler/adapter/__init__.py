@@ -16,7 +16,9 @@ the kernel interface:
   core.py     Adapter: begin/end actions, access (CREATE/READ/UPDATE/DELETE, also planned
               uses), derive, task boundaries, release; recomputes hints and tells the backend
               when a descriptor changes
-  live.py     attach an Adapter to a running profiled process (state_trace events)
+  live.py     what traced processes send to the live adapter (state_access events)
+  daemon.py   the live adapter process: socket -> Adapter -> backend, with the run-time
+              taxonomy labeler (taxonomy/runtime_labeler.py)
   replay.py   drive the Adapter from a finished run and score its online hints against the
               observed values in state_graph.json (the oracle)
 

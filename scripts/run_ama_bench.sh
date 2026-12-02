@@ -105,7 +105,7 @@ if (( NEEDS_MEMORY_SERVER )); then
     export ASP_MEMORY_INIT_KWARGS="$(cat "$OUT/configs/memory_init_kwargs.json")"
     mem_state="$(state_dir memory-state)"
     (cd "$ASP_MEMORYARENA" && TMPDIR="$mem_state" PYTHONPATH="$ASP_ROOT/src:$ASP_MEMORYARENA" \
-        "$ASP_PYTHON" -m agent_state_profiler.services memory --port "$ASP_MEM_PORT") > "$OUT/memory-server.log" 2>&1 &
+        "$ASP_PYTHON" -m agent_state_profiler.workloads.memoryarena.services memory --port "$ASP_MEM_PORT") > "$OUT/memory-server.log" 2>&1 &
     CHILDREN+=("$!")
     wait_health memory "http://127.0.0.1:$ASP_MEM_PORT/openapi.json" "${CHILDREN[-1]}" 60
 fi
@@ -119,7 +119,7 @@ args=(--llm-server vllm --llm-config "$OUT/configs/llm.yaml" --subset "$SUBSET" 
 [[ -n "${SAMPLES:-}" ]] && args+=(--samples "$SAMPLES")
 [[ -n "${DOMAINS:-}" ]] && args+=(--domains "$DOMAINS")
 # AMA-Bench imports its own top-level `src` and `utils`; keep MemoryArena off the path here.
-PYTHONPATH="$ASP_ROOT/src" "$ASP_PYTHON" -u -m agent_state_profiler.ama_bench.run "${args[@]}" \
+PYTHONPATH="$ASP_ROOT/src" "$ASP_PYTHON" -u -m agent_state_profiler.workloads.ama_bench.run "${args[@]}" \
     > "$OUT/ama-bench.log" 2>&1 || { echo "AMA-Bench failed (see ama-bench.log)"; tail -30 "$OUT/ama-bench.log"; exit 1; }
 tail -40 "$OUT/ama-bench.log" | tee "$OUT/summary.txt"
 echo "run dir: ${ASP_OUT_FINAL:-$OUT}"

@@ -33,7 +33,7 @@
       "upstream_env_server_base": "http://127.0.0.1:${ASP_WEBSHOP_PORT}",
       "bootstrap_upstream_env": true,
       "restart_upstream_env": false,
-      "upstream_launch_module": "agent_state_profiler.webshop_lite",
+      "upstream_launch_module": "agent_state_profiler.workloads.memoryarena.webshop_lite",
       "upstream_webshop_data_root": "${ASP_SHOPPING_DATA}",
       "upstream_limit_goals": 50,
       "upstream_ready_timeout": 600,

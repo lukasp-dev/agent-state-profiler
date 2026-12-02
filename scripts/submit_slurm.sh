@@ -68,8 +68,31 @@ if [[ -n "$model" ]]; then
     echo "model $ASP_LLM_MODEL ($(preset "$path" | sed 's/ /, /g'))"
 fi
 mkdir -p "$ASP_RUNS_DIR"
+# ASP_EXCLUSIVE=1 takes the whole node (not for label jobs), for runs whose latency numbers go
+# into the paper: once another job on the node changed decode speed 2x (65 vs 30 tok/s, node
+# load 37 of which ours ~15 cores on 8 allocated, GPU at 87-89 C, thermal throttling). Off by
+# default: a whole free H200 node can take long to come up, and the samples record GPU
+# throttling, sampler gaps and node load, so disturbed intervals can be found and left out.
+excl=()
+[[ "${ASP_EXCLUSIVE:-0}" == 1 && "$WORKLOAD" != label ]] && excl=(--exclusive)
+# The run-time labeler gets its own GPU (lib.sh start_labeler): ask for one more GPU
+# of the same type as ASP_SLURM_ARGS's --gres. sbatch keeps the LAST --gres it is given, so
+# these options go after ASP_SLURM_ARGS (before "$@", so the command line still wins).
+if [[ "${ASP_LABELER:-llm}" != off && -z "${ASP_LABELER_BASE_URL:-}" && "$WORKLOAD" != label ]]; then
+    g=$(grep -oE -- '--gres=gpu(:[A-Za-z0-9_]+)?:[0-9]+' <<< "${ASP_SLURM_ARGS:-}" | tail -1 || true)
+    if [[ -n "$g" ]]; then
+        n=${g##*:}
+        excl+=("${g%:*}:$(( n + 1 ))")
+        # CPUs scale with the GPUs (the cluster caps CPU:GPU at 8:1; the labeler server needs
+        # CPU too): ASP_SLURM_ARGS's --cpus-per-task is per n GPUs, so ask for (n+1)/n of it
+        c=$(grep -oE -- '--cpus-per-task=[0-9]+' <<< "${ASP_SLURM_ARGS:-}" | tail -1 || true)
+        [[ -n "$c" ]] && excl+=("--cpus-per-task=$(( ${c#*=} * (n + 1) / n ))")
+    else
+        echo "warning: no --gres=gpu[:type]:N in ASP_SLURM_ARGS; no GPU added for the run-time labeler" >&2
+    fi
+fi
 # Slurm runs a copy of the script, so pass the repo root explicitly.
 # shellcheck disable=SC2086
 sbatch --job-name="$jobname" --output="$ASP_RUNS_DIR/slurm-%j.log" \
-    --export=ALL,ASP_ROOT="$ASP_ROOT" ${ASP_SLURM_ARGS:-} "$@" \
+    --export=ALL,ASP_ROOT="$ASP_ROOT" ${ASP_SLURM_ARGS:-} "${excl[@]}" "$@" \
     "$ASP_ROOT/scripts/$SCRIPT"

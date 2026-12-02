@@ -32,7 +32,7 @@ You also need:
 - Model weights `Qwen/Qwen3-32B-FP8` and `Qwen/Qwen3-Embedding-0.6B`, set in
   `ASP_LLM_MODEL` / `ASP_EMBED_MODEL`.
 - For shopping: Java 17 (`JAVA_HOME`) and the product DB from
-  `python -m agent_state_profiler.shopping.prepare`, which needs
+  `python -m agent_state_profiler.workloads.shopping.prepare`, which needs
   `ASP_SHOPPING_INPUTS` and `ASP_SHOPPING_DATA`.
 
 ## Workloads
@@ -72,10 +72,10 @@ Analysis runs offline on a finished run directory (no GPU needed):
 
 | Command | Answers |
 | --- | --- |
-| `python -m agent_state_profiler.breakdown <run>` | Is the instrumentation complete? Time per category, resources per process group. |
-| `python -m agent_state_profiler.critical_path <run>` | Where does the agent's wall time go, across processes? What does it wait on, how idle is each server, where is queueing? |
-| `python -m agent_state_profiler.event_cost <run> [--op letta.summarize]` | For each event (a summarization, a memory update, ...): why it happened, how long it took, what it used meanwhile, what it changed. |
-| `python -m agent_state_profiler.gpu_transfers <run>` | With `ASP_NSYS=1`: GPU busy time and H2D / D2H copies per LLM call. |
+| `python -m agent_state_profiler.analysis.breakdown <run>` | Is the instrumentation complete? Time per category, resources per process group. |
+| `python -m agent_state_profiler.analysis.critical_path <run>` | Where does the agent's wall time go, across processes? What does it wait on, how idle is each server, where is queueing? |
+| `python -m agent_state_profiler.analysis.event_cost <run> [--op letta.summarize]` | For each event (a summarization, a memory update, ...): why it happened, how long it took, what it used meanwhile, what it changed. |
+| `python -m agent_state_profiler.analysis.gpu_transfers <run>` | With `ASP_NSYS=1`: GPU busy time and H2D / D2H copies per LLM call. |
 
 Example output (`event_cost`, one Letta context summarization; illustrative values):
 
@@ -98,21 +98,55 @@ and the limits (no kernel event tracing without privileges; 1 s resource samples
 third_party/MemoryArena/       upstream MemoryArena (submodule, pinned)
 third_party/AMA-Bench/         upstream AMA-Bench (submodule, pinned, unmodified)
 patches/memoryarena/port.patch paper port, applied by scripts/setup.sh
-src/agent_state_profiler/      trace hooks, hooked service launchers, shopping runner + graph export
-  trace.py                     action spans, cross-process links, per-call vLLM counters
-  memory_hooks.py              memory-server hooks for every backend (Mem0, Letta, HippoRAG internals)
-  resources.py                 resource sampler (resources.jsonl)
-  breakdown.py, critical_path.py, event_cost.py, gpu_transfers.py   offline analysis
-  ama_bench/                   extra AMA-Bench methods on the shared memory server, traced runner
-scripts/                       setup, run_physics.sh, run_shopping.sh, run_ama_bench.sh, submit_slurm.sh
-configs/                       site.example.env, shopping config template
-docs/                          profiling.md (outputs and analysis), design notes
+scripts/                       setup, run_physics.sh, run_shopping.sh, run_ama_bench.sh, run_label.sh, submit_slurm.sh
+configs/
+  site.example.env             cluster paths (copy to site.env)
+  shopping/                    shopping run config template
+  taxonomy/
+    kind_taxonomy_states.json  per object kind: a fixed taxonomy state, by_content or composite
+    label_prompt.md            LLM prompt that labels a segment with its taxonomy state
+docs/                          profiling.md (outputs and analysis), scope.md
+
+src/agent_state_profiler/
+  paths.py                     repo root, MemoryArena checkout, run directory
+  tracing/                     runs inside the traced processes and writes trace-*.jsonl
+    trace.py                   action spans, cross-process links, per-call vLLM counters
+    state_access.py            which state each action creates / reads / updates / deletes
+    memory_hooks.py            memory-server hooks for every backend (Mem0, Letta, HippoRAG)
+    action_counters.py         per-action CPU / hardware counters
+  monitor/                     live, outside the agent, while the run goes
+    progress.py                human-readable progress.log
+    resources.py               1 s resource samples (resources.jsonl): processes, GPU, node
+    hwcounters.py              per-thread hardware counters (perf_event_open)
+  taxonomy/                    taxonomy state of each state (Semantic / Episodic / Procedural / Execution / Persona)
+    segments.py                split a state's text into labeling units
+    offline_labeler.py         label a finished run, review sample, agreement with people
+    runtime_labeler.py         label states while the run goes (used by the adapter daemon)
+  adapter/                     real-time hints to the OS
+    daemon.py                  live adapter process (socket -> Adapter -> backend)
+    core.py, model.py          Action-State graph kept online, taxonomy state per state
+    hints.py, backend.py       hint descriptors and where they go (log / shared memory)
+    live.py                    what traced processes send to the daemon
+    replay.py                  same adapter over a finished run's trace (evaluation)
+  analysis/                    offline, after a run
+    state_graph.py             Action-State graph and per-kind / per-taxonomy-state statistics
+    graph_view.py              interactive HTML view of the graph
+    breakdown.py, critical_path.py, event_cost.py, gpu_transfers.py   time and resource attribution
+  workloads/                   how each benchmark is run with tracing on
+    llm_options.py             agent LLM request options (thinking budget, caps)
+    memoryarena/               traced memory/env servers, WebShop launcher, formal-reasoning runner
+    shopping/                  shopping runner, graph export, report
+    ama_bench/                 extra AMA-Bench methods on the shared memory server, traced runner
 ```
 
-The tracing hooks wrap MemoryArena's classes at run time. `services.py`
-starts the memory and env servers with them installed (all three workloads). `webshop_lite.py` is
-named as the WebShop launch module in the run config. MemoryArena itself
-carries no changes beyond `port.patch`.
+Terms: a **state** is one piece of data in a run (a memory record, a prompt, an observation);
+its **kind** is where and what it is (`mem0.memory`, `env.observation`); its **taxonomy state**
+is which of the five taxonomy categories its content belongs to.
+
+The tracing hooks wrap MemoryArena's Python classes at run time. `workloads/memoryarena/services.py`
+starts the memory and env servers with them installed (all three workloads).
+`workloads/memoryarena/webshop_lite.py` is named as the WebShop launch module in the run config.
+MemoryArena itself carries no changes beyond `port.patch`.
 
 ## License
 
