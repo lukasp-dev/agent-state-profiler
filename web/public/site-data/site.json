@@ -1,0 +1,1 @@
+{"encrypted": true, "kdf": "PBKDF2-SHA256", "iterations": 600000, "salt": "ck0PjFYpkIcpIjANnnLraQ==", "cipher": "AES-256-GCM, 12-byte IV prefix, gzip inside", "check": "enc/7656d2a4557a52fb7ef0b09a.enc", "runs": "enc/728f27fcf10b8e891eee8d8e.enc"}
