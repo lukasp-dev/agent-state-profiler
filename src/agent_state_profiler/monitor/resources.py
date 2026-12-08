@@ -247,6 +247,69 @@ def _net():
     return out
 
 
+class _Background(threading.Thread):
+    """A slow read kept off the sampling loop: the thread refreshes `latest` on its own, the loop
+    takes the newest value with its age. Used for reads that wait rather than compute (NVML's
+    PCIe counters sleep ~20 ms per call; an HTTP scrape waits on a busy server)."""
+    def __init__(self, period):
+        super().__init__(daemon=True)
+        self.period, self.latest = period, {}        # key -> (mono_ns, value)
+
+    def read(self):                                  # -> {key: value}
+        return {}
+
+    def run(self):
+        while True:
+            t0 = time.monotonic()
+            try:
+                for k, v in self.read().items():
+                    self.latest[k] = (time.monotonic_ns(), v)
+            except Exception:
+                pass
+            time.sleep(max(0.05, self.period - (time.monotonic() - t0)))
+
+    def get(self, key, now_ns):
+        got = self.latest.get(key)
+        return (got[1], (now_ns - got[0]) // 1_000_000) if got else (None, None)
+
+
+class _PcieReader(_Background):
+    """PCIe rx/tx of the GPUs this job uses. nvmlDeviceGetPcieThroughput measures over a ~20 ms
+    window and blocks for it, so 2 calls x 8 GPUs took ~330 ms of every 1 s sample on a whole
+    node (ASP_EXCLUSIVE=1). Only GPUs that run one of the job's processes are read
+    (ASP_SAMPLE_GPUS=0,1 overrides)."""
+    def __init__(self, nv, period):
+        super().__init__(period)
+        self.nv, self.wanted = nv, ()
+        fixed = os.environ.get('ASP_SAMPLE_GPUS')
+        self.fixed = tuple(int(x) for x in fixed.split(',') if x.strip()) if fixed else None
+
+    def read(self):
+        nv, out = self.nv, {}
+        for i in (self.fixed if self.fixed is not None else self.wanted):
+            h = nv.nvmlDeviceGetHandleByIndex(i)
+            out[i] = (nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_RX_BYTES),
+                      nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_TX_BYTES))
+        return out
+
+
+class _MetricsReader(_Background):
+    """vLLM /metrics scrapes (HTTP; slow when the server is busy) off the sampling loop."""
+    def __init__(self, urls, period):
+        super().__init__(period)
+        self.urls = urls                             # name -> url
+
+    def read(self):
+        out = {}
+        for name, url in self.urls.items():
+            try:
+                m = _metrics(url)
+                out[name] = {k.removeprefix('vllm:'): m[k] for k in VLLM if k in m}
+            except Exception:
+                pass
+        return out
+
+
 class _GPU:
     def __init__(self):
         try:
@@ -255,20 +318,25 @@ class _GPU:
             self.nv = pynvml
         except Exception:
             self.nv = None
+        self.pcie = None
+        if self.nv is not None:
+            self.pcie = _PcieReader(self.nv, PERIOD)
+            self.pcie.start()
 
-    def sample(self):
+    def sample(self, job_pids=()):
+        """Every visible GPU's fast NVML fields (well under 1 ms per GPU), plus the newest PCIe
+        reading of the GPUs the job uses (pcie_age_ms: how old it is). Also tells the PCIe
+        reader which GPUs those are: the ones running a process of the job."""
         nv = self.nv
         if nv is None:
             return None
-        out = []
+        out, used, now_ns = [], [], time.monotonic_ns()
         for i in range(nv.nvmlDeviceGetCount()):
             h = nv.nvmlDeviceGetHandleByIndex(i)
             d = {'index': i}
             for key, fn in (('util', lambda: nv.nvmlDeviceGetUtilizationRates(h).gpu),
                             ('mem_util', lambda: nv.nvmlDeviceGetUtilizationRates(h).memory),
                             ('mem_used', lambda: nv.nvmlDeviceGetMemoryInfo(h).used),
-                            ('pcie_rx_kbps', lambda: nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_RX_BYTES)),
-                            ('pcie_tx_kbps', lambda: nv.nvmlDeviceGetPcieThroughput(h, nv.NVML_PCIE_UTIL_TX_BYTES)),
                             ('power_mw', lambda: nv.nvmlDeviceGetPowerUsage(h)),
                             ('sm_clock', lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM)),
                             ('mem_clock', lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM)),
@@ -279,7 +347,13 @@ class _GPU:
                     d[key] = fn()
                 except Exception:
                     pass
+            if job_pids and any(pid in job_pids for pid in (d.get('procs') or {})):
+                used.append(i)
+            v, age = self.pcie.get(i, now_ns)
+            if v is not None:
+                d['pcie_rx_kbps'], d['pcie_tx_kbps'], d['pcie_age_ms'] = v[0], v[1], age
             out.append(d)
+        self.pcie.wanted = tuple(used)
         return out
 
     def _reasons(self, h):
@@ -306,6 +380,9 @@ def sample(root_pid, llm_port, embed_port):
         hw = None
     pss = _PssReader()
     pss.start()
+    vllm = _MetricsReader({name: f'http://127.0.0.1:{port}/metrics'
+                           for name, port in (('llm', llm_port), ('embed', embed_port)) if port}, PERIOD)
+    vllm.start()
     labels = {}
     me = os.getpid()
     prev_mono = None
@@ -370,15 +447,13 @@ def sample(root_pid, llm_port, embed_port):
             rec['cgroup'] = _cgroup(cg_dir)
             rec['net'] = _net()
             lap('node')
-            rec['gpu'] = gpu.sample()
+            rec['gpu'] = gpu.sample(set(procs))
             lap('gpu')
-            vl = {}
-            for name, port in (('llm', llm_port), ('embed', embed_port)):
-                try:
-                    m = _metrics(f'http://127.0.0.1:{port}/metrics')
-                    vl[name] = {k.removeprefix('vllm:'): m[k] for k in VLLM if k in m}
-                except Exception:
-                    pass
+            vl, now_ns = {}, time.monotonic_ns()
+            for name in vllm.urls:
+                v, age = vllm.get(name, now_ns)
+                if v is not None:
+                    vl[name] = dict(v, age_ms=age)
             rec['vllm'] = vl
             lap('vllm')
             rec['sample_cost_ns'] = int((time.monotonic() - t0) * 1e9)

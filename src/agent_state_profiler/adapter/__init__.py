@@ -3,19 +3,19 @@
     Agent framework --(execution & state events)--> Adapter --(object requests & hints)--> OS
 
 The adapter keeps the Action-State graph (actions, states, edges, state relations) with the
-same schema as state_graph.json, gives every state a handle and a hint descriptor, and
+same schema as state_graph.json, gives every state a handle and a hint word, and
 sends object requests (create / update hints / release) to a backend that stands in for
 the kernel interface:
 
   model.py    StateObject, Action, Edge, Relation (the graph's nodes and edges)
   hints.py    hint vocabulary, the online hint policy (what can be known at run time, no
-              future), and the bit encoding of a hint descriptor (full word / PTE tag)
+              future), and the bit encoding of a hint word (FULL: 17 bits per state / PTE3: 3 bits per page)
   backend.py  OS-side interface. LogBackend writes the request stream (what a kernel module
               would receive); ShmBackend keeps every state as a process-decoupled shared-memory
               object (survives the process that created it) and maps hints onto madvise
   core.py     Adapter: begin/end actions, access (CREATE/READ/UPDATE/DELETE, also planned
               uses), derive, task boundaries, release; recomputes hints and tells the backend
-              when a descriptor changes
+              when a hint word changes
   live.py     what traced processes send to the live adapter (state_access events)
   daemon.py   the live adapter process: socket -> Adapter -> backend, with the run-time
               taxonomy labeler (taxonomy/runtime_labeler.py)

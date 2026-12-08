@@ -1,5 +1,5 @@
 """Run-time state labeler: the taxonomy taxonomy state of each state while the run is going, so the
-adapter can put it into the hint descriptor (an offline label is too late for the OS).
+adapter can put it into the hint word (an offline label is too late for the OS).
 
     labeler = RuntimeLabeler(base_url, model, out=run_dir)  # same prompt as offline_labeler.py
     labeler.submit(handle, kind, text, t)                  # daemon, on a state_text event
