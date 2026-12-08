@@ -13,7 +13,7 @@ compared with what the run actually did (state_graph.json, built from the whole 
   priority     hint at creation, and final, vs criticality.level
   discardable  final hint vs observed rule; unsafe = uses after the hint first said discardable
   recon        final hint vs observed reconstructability
-  overhead     requests to the OS, descriptor updates per state, adapter time per event
+  overhead     requests to the OS, hint word updates per state, adapter time per event
 
 --taxonomy oracle gives the adapter the offline labels at creation (an ideal run-time
 labeler, no delay); fixed gives only the kinds fixed by definition; live re-injects the
@@ -198,7 +198,7 @@ def main():
         adapter.set_taxonomy_state(r['handle'], r['taxonomy_state'], r['volatile'], r['mixed'], t=r['t_label'])
     stats = adapter.close()
     out = dict(run=str(run), policy=a_.policy, train=a_.train, taxonomy_states=a_.taxonomy, layout=a_.layout,
-               descriptor_bits=H.bits(layout), events=len(events), adapter=stats,
+               hint_word_bits=H.bits(layout), events=len(events), adapter=stats,
                label_timing=adapter.label_timing(by_content_kinds()) if labels else None, **evaluate(run, adapter, oracle))
     dest = a_.out or run / f'adapter_eval_{tag}.json'
     dest.write_text(json.dumps(out, indent=2, default=str))
@@ -213,7 +213,7 @@ def main():
     print(f"  unsafe uses after discardable: {out['unsafe_uses_after_discardable']}"
           + (f" by kind {out['unsafe_uses_by_kind']}" if out.get('unsafe_uses_by_kind') else ''))
     ad = stats.get('adapter_us') or {}
-    print(f"  OS requests {stats['requests']}, descriptor updates {stats['hint_updates']}, "
+    print(f"  OS requests {stats['requests']}, hint word updates {stats['hint_updates']}, "
           f"adapter per event p50 {ad.get('p50')} us p99 {ad.get('p99')} us -> {dest.name}")
 
 

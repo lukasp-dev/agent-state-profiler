@@ -447,10 +447,33 @@ nsys_window() {  # nsys_window start|stop: open/close the capture on every profi
     return 0
 }
 
+# GPU health check (monitor/gpu_check.py): load every GPU of the job for ASP_GPU_CHECK_S (20 s)
+# and stop before anything else if one cannot hold its clocks (overheating, hardware
+# slowdown), so a measured run does not start on a bad GPU. Writes $OUT/gpu_check.json.
+#   ASP_GPU_CHECK=0             skip it
+#   ASP_GPU_MIN_CLOCK_FRAC=0.5  ASP_GPU_MAX_TEMP_C=87   thresholds
+gpu_check() {
+    [[ "${ASP_GPU_CHECK:-1}" == 1 ]] || { phase "gpu check skipped (ASP_GPU_CHECK=0)"; return 0; }
+    phase "gpu check: loading every GPU for ${ASP_GPU_CHECK_S:-20} s"
+    local rc=0 line
+    "$ASP_PYTHON" -m agent_state_profiler.monitor.gpu_check --out "$OUT/gpu_check.json" > "$OUT/gpu_check.log" 2>&1 || rc=$?
+    while IFS= read -r line; do echo "$line"; phase "$line"; done < <(grep '^gpu check' "$OUT/gpu_check.log")
+    (( rc == 0 )) && return 0
+    if (( rc != 3 )); then       # the check itself broke (not a bad GPU): say so and go on
+        phase "gpu check could not run (exit $rc, see gpu_check.log); continuing without it"
+        tail -5 "$OUT/gpu_check.log"
+        return 0
+    fi
+    tail -20 "$OUT/gpu_check.log" >&2
+    echo "gpu check failed on $(hostname -s) (see $OUT/gpu_check.log); stopping before the model servers" >&2
+    return 1
+}
+
 start_models() {
     # ASP_DRY_RUN=1: stop here, after the run dir and configs are written (no GPU needed).
     if [[ "${ASP_DRY_RUN:-0}" == 1 ]]; then echo "dry run: stopping before model servers; run dir $OUT"; exit 0; fi
     setup_local_disk
+    gpu_check || exit 3
     local llm_model embed_model
     llm_model=$(stage_model llm "$ASP_LLM_MODEL")
     embed_model=$(stage_model embed "$ASP_EMBED_MODEL")
@@ -570,7 +593,7 @@ start_labeler() {
 
 # Real-time adapter (src/agent_state_profiler/adapter): one daemon receives every process's
 # trace events over a unix socket, builds the Action-State graph live and sends hint
-# descriptors to its backend as they change. ASP_ADAPTER=log (default; request stream in
+# hint words to its backend as they change. ASP_ADAPTER=log (default; request stream in
 # $OUT/adapter_requests.jsonl) | shm (states as /dev/shm objects + madvise) | off.
 # Started before the memory/env servers and the runner, which inherit ASP_ADAPTER_SOCKET.
 start_adapter() {

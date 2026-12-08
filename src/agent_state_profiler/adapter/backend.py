@@ -1,7 +1,7 @@
 """OS-side interface of the adapter, with two user-space stand-ins.
 
-    create(obj, word)   a new process-decoupled state object with its hint descriptor
-    update(obj, word)   the descriptor changed
+    create(obj, word)   a new process-decoupled state object with its hint word
+    update(obj, word)   the hint word changed
     access(obj, edge)   a use (planned uses arrive here before they happen)
     release(obj)        the object's lifetime ended (an action ending is not a release)
     close() -> stats
@@ -51,7 +51,7 @@ class Backend:
         self.n['release'] += 1
 
     def close(self):
-        return dict(requests=dict(self.n), descriptor_bits=H.bits(self.layout))
+        return dict(requests=dict(self.n), hint_word_bits=H.bits(self.layout))
 
 
 class LogBackend(Backend):

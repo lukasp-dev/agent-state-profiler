@@ -39,7 +39,8 @@ class Relation:
 
 @dataclass
 class Hints:
-    """The descriptor the OS receives for one state (see hints.py for values and bits)."""
+    """The hints of one state; hints.pack encodes them into the hint word the OS receives
+    (see hints.py for values and bits)."""
     taxonomy_state: str = 'Unknown'             # Semantic / Episodic / Procedural / Execution / Persona / Unknown
     location: str = 'internal'       # internal / external
     volatile: bool = False
@@ -66,7 +67,7 @@ class StateObject:
     tasks: set = field(default_factory=set)
     reads: int = 0
     hint_updates: int = 0
-    word: Optional[int] = None            # last descriptor sent to the backend
+    word: Optional[int] = None            # last hint word sent to the backend
     write_cost_s: Optional[float] = None  # share of the action that wrote the current content
     write_tokens: Optional[int] = None
     flags: set = field(default_factory=set)   # read, retrieved, included, ... (policy inputs)

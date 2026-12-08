@@ -75,6 +75,7 @@ Analysis runs offline on a finished run directory (no GPU needed):
 | `python -m agent_state_profiler.analysis.breakdown <run>` | Is the instrumentation complete? Time per category, resources per process group. |
 | `python -m agent_state_profiler.analysis.critical_path <run>` | Where does the agent's wall time go, across processes? What does it wait on, how idle is each server, where is queueing? |
 | `python -m agent_state_profiler.analysis.event_cost <run> [--op letta.summarize]` | For each event (a summarization, a memory update, ...): why it happened, how long it took, what it used meanwhile, what it changed. |
+| `python -m agent_state_profiler.analysis.resource_view <run>` | Monitoring-style HTML (`resource_view.html`): every resource series over time with filters, event timeline, actions table. |
 | `python -m agent_state_profiler.analysis.gpu_transfers <run>` | With `ASP_NSYS=1`: GPU busy time and H2D / D2H copies per LLM call. |
 
 Example output (`event_cost`, one Letta context summarization; illustrative values):
@@ -125,12 +126,13 @@ src/agent_state_profiler/
   adapter/                     real-time hints to the OS
     daemon.py                  live adapter process (socket -> Adapter -> backend)
     core.py, model.py          Action-State graph kept online, taxonomy state per state
-    hints.py, backend.py       hint descriptors and where they go (log / shared memory)
+    hints.py, backend.py       hint words and where they go (log / shared memory)
     live.py                    what traced processes send to the daemon
     replay.py                  same adapter over a finished run's trace (evaluation)
   analysis/                    offline, after a run
     state_graph.py             Action-State graph and per-kind / per-taxonomy-state statistics
     graph_view.py              interactive HTML view of the graph
+    resource_view.py           monitoring-style HTML of resources.jsonl + trace (time series, timeline)
     breakdown.py, critical_path.py, event_cost.py, gpu_transfers.py   time and resource attribution
   workloads/                   how each benchmark is run with tracing on
     llm_options.py             agent LLM request options (thinking budget, caps)

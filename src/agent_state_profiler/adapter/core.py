@@ -1,7 +1,7 @@
 """The adapter: builds the Action-State graph event by event and keeps the OS informed.
 
 Every call updates the graph in place and recomputes the hints of only the states the event
-concerns; when a state's encoded descriptor changes, the backend gets create/update at once.
+concerns; when a state's hint word changes, the backend gets create/update at once.
 Nothing looks ahead, so the same code runs live (live.py / daemon.py) and in replay.py.
 
     a = Adapter(LogBackend('requests.jsonl'))
@@ -48,7 +48,7 @@ class Adapter:
         self.reads_by = defaultdict(set)         # action -> handles it READ
         self._depth = 0                          # nesting of timed calls (_enter / _tick)
         self.event_ns = []                       # processing time per event (adapter overhead)
-        self.history = []                        # (t, handle, word) per descriptor sent
+        self.history = []                        # (t, handle, word) per hint word sent
 
     # ---- queries used by the policy
     def task_ended(self, task):
@@ -241,7 +241,7 @@ class Adapter:
             self._write_taxonomy_state(o, c[0], c[1], len(c) > 2 and c[2], 'fixed', o.created_ns, refresh=False)
 
     def set_taxonomy_state(self, handle, taxonomy_state, volatile=False, mixed=False, t=None, info=None):
-        """The labeler labeled this state: update its descriptor, then the containers that
+        """The labeler labeled this state: update its hint word, then the containers that
         are still to be used (a prompt already sent gains nothing from a taxonomy state)."""
         t0 = self._enter()
         o = self.states.get(handle)

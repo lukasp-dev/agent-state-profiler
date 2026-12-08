@@ -4,7 +4,7 @@
         [--backend log|shm] [--layout full|pte3]
 
 Processes forward their events with live.py (ASP_ADAPTER_SOCKET). Each event updates the
-graph at once and any changed hint descriptor goes to the backend at once. On SIGTERM /
+graph at once and any changed hint word goes to the backend at once. On SIGTERM /
 SIGINT it writes:
     adapter_graph.json     the graph as the adapter built it live (states with their hints)
     adapter_stats.json     events, requests, hint updates, adapter time per event, and the
@@ -16,7 +16,7 @@ creation. Kinds labeled by content (by_content) are labeled while the run goes b
 taxonomy.runtime_labeler.RuntimeLabeler on its own LLM server (ASP_LABELER_BASE_URL / ASP_LABELER_MODEL;
 lib.sh start_labeler puts one on a separate GPU). Processes send where each state's text
 was written (live.send_text_ref); the labeler labels its segments in background threads and
-the descriptor is updated when the label arrives (Adapter.set_taxonomy_state), unless the state is no
+the hint word is updated when the label arrives (Adapter.set_taxonomy_state), unless the state is no
 longer in use; containers (composite kinds) still to be used take the mix of what they
 contain. Until then the state is Unknown. Without a labeler server, by_content states stay
 Unknown. Writes adapter_labels.jsonl / adapter_taxonomy_states.jsonl (runtime_labeler.py) and, in
@@ -122,7 +122,7 @@ def main():
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
-    print(f'adapter daemon: {a.socket} -> {a.backend} backend, {H.bits(layout)}-bit descriptors', flush=True)
+    print(f'adapter daemon: {a.socket} -> {a.backend} backend, {H.bits(layout)}-bit hint words', flush=True)
 
     lag, n, bad, sessions, texts, text_bad = [], 0, 0, set(), 0, 0
     while not stop:

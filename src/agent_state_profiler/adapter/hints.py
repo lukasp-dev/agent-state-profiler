@@ -1,4 +1,5 @@
-"""Hint vocabulary, online hint policies, and the bit encoding of a descriptor.
+"""Hint vocabulary, online hint policies, and the bit encoding of a hint word (the integer the
+OS gets per state; called hint word, not descriptor, to keep it apart from file descriptors).
 
 Online means: computed from what the adapter has seen so far (object kind, taxonomy state, its
 derivations, the current task, accesses up to now), never from the future. replay.py scores
@@ -9,8 +10,8 @@ Policies
   HistoryPolicy  per (kind, taxonomy state, volatile): the most common observed value in other runs
                  (state_graph.json of training runs); falls back to RulesPolicy
 
-Encoding (pack / unpack). The OS gets the descriptor as an integer:
-  FULL  17 bits, one 32-bit word per state object (object table / descriptor)
+Encoding (pack / unpack). The OS gets the hint word as an integer:
+  FULL  17 bits, one 32-bit word per state object (an object table entry)
   PTE3  3 bits, what fits in x86-64 PTE software-available bits 9-11 if hints were stored
         per page: [high priority][reused in task][discardable]
 """
