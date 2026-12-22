@@ -44,6 +44,7 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
+from agent_state_profiler.opnames import canon
 
 LLM_PHASES = ('queue', 'prefill', 'decode')
 # Memory-server work an LLM call can be part of (innermost enclosing operation wins).
@@ -79,7 +80,7 @@ def load(run):
 def roles_of(events):
     roles = {}
     for e in events:
-        op = e.get('operation') or ''
+        op = canon(e.get('operation')) or ''
         if e['kind'] == 'session_start':
             roles[e['pid']] = 'runner'
         elif op.startswith(('mem0.', 'qdrant.', 'embedding.', 'memory.init.', 'memory.update.', 'memory.retrieval.',
@@ -120,7 +121,7 @@ def build(events):
             starts[e['action_id']] = e
         elif k in ('action_end', 'action_error') and e.get('action_id') in starts:
             s = starts.pop(e['action_id'])
-            nodes[s['action_id']] = dict(id=s['action_id'], kind='action', op=s['operation'], pid=s['pid'],
+            nodes[s['action_id']] = dict(id=s['action_id'], kind='action', op=canon(s['operation']), pid=s['pid'],
                                          session=s.get('session_id'),
                                          thread=s.get('thread_id'), t0=_t(s), t1=_t(e),
                                          parent=s.get('parent_action_id'), remote=s.get('remote_parent_action_id'),

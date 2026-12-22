@@ -19,6 +19,19 @@ export interface GpuCheck {
   ok: boolean
   gpus: { i: number; clock: number; max_clock: number; temp: number; tflops: number; ok: boolean }[]
 }
+// analysis/hardware.py: the capacities behind the percentages
+export interface Hardware {
+  host?: string | null
+  gpus: { index: number; name?: string; mem_total?: number; power_limit_w?: number; max_sm_mhz?: number; max_mem_mhz?: number; numa?: number }[]
+  cpu: { node_cores?: number; job_cores?: number; model?: string; numa_nodes?: number }
+  memory: { node_total?: number; swap_total?: number; cgroup_limit?: number }
+  servers: Record<string, { model?: string | null; served_name?: string | null; max_model_len?: number | null; kv_cache_tokens?: number
+    kv_cache_gib?: number; weights_gib?: number; max_concurrency?: number; role?: string }>
+  text?: string
+}
+export const GIB = 2 ** 30
+export const gib = (b: number | null | undefined, d = 0) => (b == null ? '' : b >= 1024 * GIB ? `${(b / GIB / 1024).toPrecision(2)} TiB` : `${(b / GIB).toFixed(d)} GiB`)
+
 export interface Run {
   handle: string
   date: string
@@ -34,6 +47,7 @@ export interface Run {
   os_requests: { create: number; update: number; access: number; release: number } | null
   labeler: { segments_asked?: number; segments_failed?: number; label_delay_ms?: { p50: number; p90: number } } | null
   gpu_check: GpuCheck | null
+  hardware: Hardware | null
   views: string[]
   files: Record<string, string>
 }

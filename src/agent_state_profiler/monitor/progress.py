@@ -46,7 +46,7 @@ _thread = None
 # Short names for the tick snapshot.
 ALIAS = {'LLM.chat.completions.create': 'LLM', 'agent.generate_action': 'agent',
          'environment.http': 'env.http', 'webshop.runtime.step': 'runtime.step'}
-QUIET = ('qdrant.', 'embedding.', 'webshop.runtime.', 'agent.retain_turn', 'mem0._add_to_vector_store')
+QUIET = ('qdrant.', 'embedding.', 'mem0.embed', 'webshop.runtime.', 'agent.retain_turn', 'mem0._add_to_vector_store')
 
 
 def _out():

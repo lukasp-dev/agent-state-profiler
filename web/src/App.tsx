@@ -5,9 +5,13 @@ import RunPicker from './components/RunPicker'
 import Summary from './components/Summary'
 import HtmlView from './components/HtmlView'
 import ReportView from './components/ReportView'
+import TurnsView from './components/TurnsView'
+import Mem0View from './components/Mem0View'
 
 export const VIEWS = [
   ['summary', 'Summary'],
+  ['turns', 'Turns'],
+  ['mem0', 'Mem0'],
   ['graph', 'State graph'],
   ['resources', 'Resources'],
   ['report', 'Report'],
@@ -96,6 +100,8 @@ export default function App() {
           <HtmlView key={run.handle + shown} site={site} path={run.files[shown]} title={shown} />
         )}
         {shown === 'report' && <ReportView key={run.handle} site={site} path={run.files.report} />}
+        {shown === 'turns' && <TurnsView key={run.handle} site={site} path={run.files.turns} hw={run.hardware} />}
+        {shown === 'mem0' && <Mem0View key={run.handle} site={site} path={run.files.mem0} />}
       </main>
     </div>
   )

@@ -171,7 +171,7 @@ for i,e in enumerate(events):
                 if isinstance(record,dict) and 'id' in record:
                     sid=state(('mem0_record',str(record['id'])),f'local Qdrant record {record["id"]}','persistent Mem0 record accessed by search/get',record.get('payload',record),e)
                     edge(aid,sid,'READ')
-        if operation=='embedding.local' and kind=='action_end':
+        if operation in ('mem0.embed','embedding.local') and kind=='action_end':
             # Embedding output is transient here; its stored representation is part
             # of a Qdrant record only when an actual insert/update is observed.
             a['note']='embedding return value is not promoted to an independent retained state'

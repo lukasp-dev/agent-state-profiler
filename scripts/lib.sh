@@ -102,7 +102,21 @@ load_site() {
     export OPENAI_MAX_RETRIES=1 MEM0_TELEMETRY=false HF_HUB_DISABLE_XET=1
     export TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" PYTHONDONTWRITEBYTECODE=1
     export PYTHONPATH="$ASP_ROOT/src:$ASP_MEMORYARENA${PYTHONPATH:+:$PYTHONPATH}"
-    [[ -n "${JAVA_HOME:-}" ]] && export PATH="$JAVA_HOME/bin:$PATH"
+    # JAVA_HOME (WebShop's search engine, pyserini, loads libjvm.so from it): an OS update can
+    # replace the JDK directory (java-17-openjdk-17.0.21.0.9-... became 17.0.21.1.2-... on
+    # 2026-12-21 and every WebShop /create failed). A JAVA_HOME without bin/java is replaced by
+    # the JDK of the java on PATH, or else the newest /usr/lib/jvm/java-17-*.
+    if [[ -n "${JAVA_HOME:-}" && ! -x "$JAVA_HOME/bin/java" ]]; then
+        local jh=""
+        command -v java > /dev/null && jh=$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")
+        [[ -x "$jh/bin/java" ]] || jh=$(ls -d /usr/lib/jvm/java-17-openjdk-* 2>/dev/null | sort -V | tail -1)
+        echo "JAVA_HOME $JAVA_HOME does not exist; using ${jh:-none}" >&2
+        JAVA_HOME="$jh"
+    fi
+    if [[ -n "${JAVA_HOME:-}" ]]; then
+        export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
+        [[ -f "$JAVA_HOME/lib/server/libjvm.so" ]] && export JVM_PATH="$JAVA_HOME/lib/server/libjvm.so"
+    fi
     return 0
 }
 
@@ -118,6 +132,21 @@ new_run_dir() {
     # something against the limit it hit
     { echo; nvidia-smi --query-gpu=index,name,power.limit,enforced.power.limit,power.default_limit,power.max_limit,clocks.max.sm,clocks.max.mem,clocks.applications.graphics,persistence_mode --format=csv
       echo; nvidia-smi -q -d POWER,CLOCK,PERFORMANCE; } >> "$OUT/gpu-info.txt" 2>&1 || true
+    # placement: which CPUs, NUMA domains and GPUs this job got (H200 nodes: 2 CPU chips, each
+    # split into 2 NUMA domains of 16 cores with 2 GPUs; L3 cache is shared per chip)
+    {
+        echo "job cpus: $(grep Cpus_allowed_list /proc/self/status | cut -f2)"
+        echo "job mem nodes: $(grep Mems_allowed_list /proc/self/status | cut -f2)"
+        for n in /sys/devices/system/node/node*; do
+            c=$(cut -d, -f1 "$n/cpulist" | cut -d- -f1)
+            echo "$(basename "$n"): cpus $(cat "$n/cpulist") chip $(cat /sys/devices/system/cpu/cpu$c/topology/physical_package_id 2>/dev/null)"
+        done
+        nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>/dev/null | while IFS=, read -r i bus; do
+            b=$(echo "$bus" | tr -d ' ' | tr 'A-F' 'a-f' | sed 's/^0000//; s/^00000000/0000/')
+            f=$(ls -d /sys/bus/pci/devices/*"${b: -12}" 2>/dev/null | head -1)
+            echo "gpu $i ($bus): numa $(cat "$f/numa_node" 2>/dev/null || echo ?)"
+        done
+    } > "$OUT/placement.txt" 2>&1 || true
     {
         echo "agent-state-profiler $(git -C "$ASP_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$ASP_ROOT" diff --quiet 2>/dev/null || echo ' (dirty)')"
         echo "MemoryArena $(git -C "$ASP_MEMORYARENA" rev-parse HEAD) + port.patch"
@@ -189,7 +218,27 @@ cleanup_children() {
         fi
         (( ok )) && rm -rf "$ASP_LOCAL_ROOT"
     fi
+    queue_site_update
     return 0
+}
+
+# Run website (scripts/update_site.sh): when a run ends, queue a small CPU job that adds the run
+# to the site and redeploys it, starting after this job (afterany). On by default when the site
+# password file and a Vercel login exist; ASP_SITE_UPDATE=0 turns it off.
+#   ASP_SITE_SLURM_ARGS   sbatch flags (default: this job's --account, -p cpu-small -q inferno)
+queue_site_update() {
+    [[ "${ASP_SITE_UPDATE:-1}" == 1 && -n "${SLURM_JOB_ID:-}" ]] || return 0
+    [[ -s "${ASP_SITE_PASSWORD_FILE:-$HOME/.config/asp-site/password}" ]] || return 0
+    [[ -f "$HOME/.local/share/com.vercel.cli/auth.json" ]] || { phase "run site: no Vercel login; not updated"; return 0; }
+    local acct id
+    acct=$(grep -oE -- '--account=[^ ]+' <<< "${ASP_SLURM_ARGS:-}" | tail -1 || true)
+    # shellcheck disable=SC2086
+    id=$(sbatch --parsable --dependency="afterany:$SLURM_JOB_ID" \
+            --output="${ASP_RUNS_DIR:-$(dirname "${ASP_OUT_FINAL:-$OUT}")}/site-update-%j.log" \
+            --export=ALL,ASP_ROOT="$ASP_ROOT" ${ASP_SITE_SLURM_ARGS:-$acct -p cpu-small -q inferno} \
+            "$ASP_ROOT/scripts/update_site.sh" 2>&1) \
+        && echo "run site update queued: job $id" \
+        || echo "run site update not queued: $id"
 }
 
 # Node-local disk (ASP_LOCAL_DISK=1, the default). On a cluster the venv, the vLLM

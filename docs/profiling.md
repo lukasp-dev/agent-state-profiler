@@ -69,7 +69,7 @@ physics run has one session per backend (`ASP_SESSION_ID=physics-<backend>`).
 | --- | --- |
 | runner | `agent.generate_action`, `agent.retain_turn`, `LLM.chat.completions.create`, `memory.http`, `environment.http` |
 | memory server, any backend | `memory.init.<backend>`, `memory.update.<backend>` (add_chunk), `memory.retrieval.<backend>` (wrap_user_prompt), `memory.footprint.<backend>`, `embedding.openai`, `LLM.chat.completions.create` |
-| Mem0 | `mem0.add` (state: ADD / UPDATE / DELETE counts), `mem0.search`, `mem0._add_to_vector_store`, `qdrant.<op>`, `embedding.local` |
+| Mem0 | `mem0.add` (state: ADD / UPDATE / DELETE counts), `mem0.search`, `mem0._add_to_vector_store`, `qdrant.<op>`, `mem0.embed` (Mem0's embedding function; `embedding.local` before 2026-12-21), `embedding.http` (its request to the embedding server; was `embedding.openai`) |
 | Letta / MemGPT | `letta.agent.step` (one turn), `letta.agent.inner_step` (one LLM round), `letta.agent.llm` (state: reply tokens, context window), `letta.tool`, `letta.summarize` (state: in-context messages and tokens before / after), `letta.passage.insert`, `letta.passage.list` |
 | HippoRAG | `hipporag.index` (state: graph nodes / edges and embedding counts before / after), `hipporag.openie`, `hipporag.embed_store.insert`, `hipporag.graph.{augment,synonymy,save}`, `hipporag.retrieve` and `hipporag.retrieve.{prepare,query_embed,fact_scores,rerank,graph_search,ppr,dense}` |
 | env server, WebShop | `webshop.reset`, `webshop.step`, `webshop.runtime.<op>` |
@@ -82,8 +82,13 @@ Memory-server hooks are installed when the server first constructs a backend
 
 ## Resource samples (`resources.jsonl`)
 
-One `res_meta` record, then `res_sample` records with cumulative counters. Diff two
-samples per pid (a process's counters vanish when it exits):
+One `res_meta` record, then `res_sample` records with cumulative counters. `res_meta.capacity`
+(runs from 2026-12-22) holds the machine's static limits: each GPU's name, memory total, power
+cap, max clocks and NUMA node; the node's and the job's CPU counts; RAM, swap and the cgroup's
+memory and CPU limits. `analysis/hardware.py` reads them (and, for older runs, `gpu-info.txt`,
+`placement.txt`, the first sample and the vLLM logs) so every view can say what a percentage
+or a GB figure is a share of. Diff two samples per pid (a process's counters vanish when it
+exits):
 
 - `procs.<pid>`: `group` (llm, embed, runner, memory, env, webshop, java, job), `rss`, `pss`,
   `pss_anon`, `pss_file`, `swap`, `hwm`, `minflt`, `majflt`, `utime`, `stime` (ticks),

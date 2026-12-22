@@ -35,6 +35,10 @@ trace-*.jsonl and as nsys) and time_ns (wall clock).
           the sampler's blind spot in seconds (node overload, blocked filesystem).
   sample_cost_ns, sample_cost_parts_ms   time spent collecting, in total and per part.
 
+The first record, res_meta, carries the sampler's settings and `capacity`: the machine's
+static limits (GPU model, memory, power cap and max clocks; node and job CPU counts; RAM and
+the cgroup limits), read once by analysis/hardware.py.
+
 Cost (the sampler had taken 0.3-0.5 s per sample):
   - the job tree is followed through /proc/<pid>/task/<tid>/children from the root.
     The old way read /proc/*/stat for every process on the node (~4000 on a shared
@@ -53,6 +57,7 @@ them to an action means intersecting that action's interval with samples.
 """
 import json
 import os
+import socket
 import threading
 import time
 import urllib.request
@@ -363,6 +368,71 @@ class _GPU:
         return [name for bit, name in THROTTLE if bits & bit]
 
 
+def _capacity(gpu, cg_dir):
+    """Static limits of the machine, written once into res_meta.capacity so percentages can
+    be read against the whole (analysis/hardware.py): every visible GPU's name, memory,
+    power cap, max clocks and NUMA node; the node's and the job's CPU count; RAM, swap and the
+    job cgroup's memory and CPU limits."""
+    cap = {'host': socket.gethostname(), 'gpus': [], 'cpu': {}, 'memory': {}}
+    nv = gpu.nv
+    if nv is not None:
+        try:
+            for i in range(nv.nvmlDeviceGetCount()):
+                h = nv.nvmlDeviceGetHandleByIndex(i)
+                g = {'index': i}
+                for key, fn in (('name', lambda: nv.nvmlDeviceGetName(h)),
+                                ('mem_total', lambda: nv.nvmlDeviceGetMemoryInfo(h).total),
+                                ('power_limit_w', lambda: nv.nvmlDeviceGetEnforcedPowerLimit(h) / 1000),
+                                ('max_sm_mhz', lambda: nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_SM)),
+                                ('max_mem_mhz', lambda: nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_MEM)),
+                                ('bus_id', lambda: nv.nvmlDeviceGetPciInfo(h).busId)):
+                    try:
+                        v = fn()
+                        g[key] = v.decode() if isinstance(v, bytes) else v
+                    except Exception:
+                        pass
+                bus = g.get('bus_id')
+                if bus:                      # NVML "00000000:BB:00.0" -> sysfs "0000:bb:00.0"
+                    try:
+                        g['numa'] = int(Path(f'/sys/bus/pci/devices/{bus[-12:].lower()}/numa_node').read_text())
+                    except (OSError, ValueError):
+                        pass
+                cap['gpus'].append(g)
+        except Exception:
+            pass
+    try:
+        cap['cpu']['node_cores'] = os.cpu_count()
+        cap['cpu']['job_cores'] = len(os.sched_getaffinity(0))
+        cap['cpu']['numa_nodes'] = len([d for d in os.listdir('/sys/devices/system/node') if d.startswith('node') and d[4:].isdigit()])
+        for line in open('/proc/cpuinfo'):
+            if line.startswith('model name'):
+                cap['cpu']['model'] = line.split(':', 1)[1].strip()
+                break
+    except Exception:
+        pass
+    try:
+        mi = {}
+        for line in open('/proc/meminfo'):
+            k, v = line.split(':', 1)
+            if k in ('MemTotal', 'SwapTotal'):
+                mi[k] = int(v.split()[0]) * 1024
+        cap['memory']['node_total'], cap['memory']['swap_total'] = mi.get('MemTotal'), mi.get('SwapTotal')
+    except Exception:
+        pass
+    if cg_dir:
+        try:
+            v = (cg_dir / 'memory.max').read_text().strip()
+            cap['memory']['cgroup_limit'] = int(v) if v != 'max' else None
+        except (OSError, ValueError):
+            pass
+        try:
+            q, per = (cg_dir / 'cpu.max').read_text().split()
+            cap['cpu']['cpu_quota_cores'] = round(int(q) / int(per), 2) if q != 'max' else None
+        except (OSError, ValueError):
+            pass
+    return cap
+
+
 def sample(root_pid, llm_port, embed_port):
     out = Path(os.environ['ASP_OUT'])
     path = out / 'resources.jsonl'
@@ -391,7 +461,7 @@ def sample(root_pid, llm_port, embed_port):
                             'period_s': PERIOD, 'clk_tck': os.sysconf('SC_CLK_TCK'),
                             'page_size': os.sysconf('SC_PAGE_SIZE'), 'cgroup': str(cg_dir) if cg_dir else None,
                             'root_pid': root_pid, 'pss_period_s': PSS_PERIOD, 'hw': hw_info,
-                            'gpu_nvml': gpu.nv is not None}) + '\n')
+                            'gpu_nvml': gpu.nv is not None, 'capacity': _capacity(gpu, cg_dir)}) + '\n')
         while True:
             t0 = time.monotonic()
             parts = {}

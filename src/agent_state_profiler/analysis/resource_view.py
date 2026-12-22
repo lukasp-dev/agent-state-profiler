@@ -29,6 +29,8 @@ import gzip
 import json
 from collections import defaultdict
 from pathlib import Path
+from agent_state_profiler.analysis.hardware import gib, gpu_summary, hardware
+from agent_state_profiler.opnames import canon
 
 GROUP_ORDER = ['llm', 'embed', 'memory', 'runner', 'env', 'webshop', 'classifier', 'java']
 BAD_THROTTLE = {'sw_thermal', 'hw_thermal', 'hw_slowdown', 'hw_power_brake'}
@@ -271,6 +273,8 @@ def build(run):
             keys.sort(key=lambda e: (e != 'total', e))
         panels.append(dict(id=pid_, sec=sec, title=title, unit=unit, dim=dim, zero=zero, max=mx, note=note,
                            keys=keys))
+    hw = hardware(run)
+    _annotate(panels, hw)
     series = {k: [_r(v) for v in a] for k, a in S.items()}
 
     actions, episodes, open_ep = _trace(run, t0, pid_group)
@@ -278,7 +282,58 @@ def build(run):
     gaps = [[T[i], s['gap_s']] for i, s in enumerate(samples) if s.get('gap_s')]
     return dict(run=run.name, host=host, wall0_ns=samples[0]['time_ns'], period=meta.get('period_s', 1.0),
                 t=T, dims=dims, panels=panels, series=series, actions=actions, episodes=episodes,
-                gaps=gaps, hw=meta.get('hw'), cgroup=meta.get('cgroup'), n_samples=n)
+                gaps=gaps, hw=meta.get('hw'), cgroup=meta.get('cgroup'), n_samples=n,
+                hardware=hw, hardware_text=hw.get('text') or '')
+
+
+def _annotate(panels, hw):
+    """Give each panel the capacity its values are a share of (analysis/hardware.py): `cap`
+    is drawn as a dashed reference line and used in the hover readout; the note says what
+    the whole is. Panels whose values are far below the whole (RSS vs. node RAM) get only the
+    note, so the chart keeps its detail."""
+    gpus, cpu, mem, srv = hw.get('gpus') or [], hw.get('cpu') or {}, hw.get('memory') or {}, hw.get('servers') or {}
+    names = gpu_summary(hw)
+
+    def gmax(f):
+        return max((g.get(f) or 0) for g in gpus) or None if gpus else None
+    for p in panels:
+        cap = note = None
+        if p['id'] == 'gmem' and gmax('mem_total'):
+            cap, note = gmax('mem_total'), f'of {gib(gmax("mem_total"))} per GPU ({names})'
+        elif p['id'] == 'gprocmem' and gmax('mem_total'):
+            note = f'each GPU has {gib(gmax("mem_total"))} ({names})'
+        elif p['id'] in ('gutil', 'gmutil', 'gtemp', 'gpcierx', 'gpcietx') and names:
+            note = names
+        elif p['id'] == 'gpower' and gmax('power_limit_w'):
+            cap, note = gmax('power_limit_w'), f'power cap {gmax("power_limit_w"):.0f} W'
+        elif p['id'] == 'gsm' and gmax('max_sm_mhz'):
+            cap, note = gmax('max_sm_mhz'), f'max {gmax("max_sm_mhz")} MHz'
+        elif p['id'] == 'gmemclk' and gmax('max_mem_mhz'):
+            cap, note = gmax('max_mem_mhz'), f'max {gmax("max_mem_mhz")} MHz'
+        elif p['id'] == 'cpu' and (cpu.get('job_cores') or cpu.get('node_cores')):
+            cap = cpu.get('job_cores') or cpu.get('node_cores')
+            note = (f"the job may use {cpu['job_cores']} of the node's {cpu['node_cores']} cores" if cpu.get('job_cores') and cpu.get('node_cores')
+                    else f'{cap} cores') + (f" ({cpu['model']})" if cpu.get('model') else '')
+        elif p['id'] in ('rss', 'pss') and (mem.get('cgroup_limit') or mem.get('node_total')):
+            note = ' · '.join(x for x in [f"job limit {gib(mem['cgroup_limit'])}" if mem.get('cgroup_limit') else '',
+                                          f"node RAM {gib(mem['node_total'])}" if mem.get('node_total') else ''] if x)
+        elif p['id'] == 'cgmem' and mem.get('cgroup_limit'):
+            cap, note = mem['cgroup_limit'], f"limit {gib(mem['cgroup_limit'])}"
+        elif p['id'] == 'nodemem' and mem.get('node_total'):
+            note = f"the node has {gib(mem['node_total'])}" + (f", swap {gib(mem['swap_total'])}" if mem.get('swap_total') else '')
+        elif p['id'] == 'vkv' and any(x.get('kv_cache_tokens') for x in srv.values()):
+            note = '100 % = ' + '; '.join(f"{n}: {x['kv_cache_tokens']:,} tokens" + (f" ({x['kv_cache_gib']:.3g} GiB)" if x.get('kv_cache_gib') else '')
+                                          for n, x in srv.items() if x.get('kv_cache_tokens'))
+        elif p['id'] in ('vrun', 'vwait') and any(x.get('max_concurrency') for x in srv.values()):
+            note = 'full-length requests that fit the KV cache: ' + '; '.join(
+                f"{n}: {x['max_concurrency']:.3g} of {x['max_model_len']:,} tokens" if x.get('max_model_len') else f"{n}: {x['max_concurrency']:.3g}"
+                for n, x in srv.items() if x.get('max_concurrency'))
+        elif p['id'] in ('vptok', 'vgtok') and any(x.get('max_model_len') for x in srv.values()):
+            note = 'context: ' + '; '.join(f"{n}: {x['max_model_len']:,} tokens" for n, x in srv.items() if x.get('max_model_len'))
+        if cap is not None:
+            p['cap'] = cap
+        if note:
+            p['note'] = f"{p['note']} · {note}" if p['note'] else note
 
 
 def _trace(run, t0, pid_group):
@@ -301,7 +356,7 @@ def _trace(run, t0, pid_group):
                     if not st:
                         continue
                     ts, s = st
-                    op = s.get('operation') or '?'
+                    op = canon(s.get('operation')) or '?'
                     pid = s.get('pid')
                     info = {}
                     v = e.get('vllm')
@@ -365,6 +420,7 @@ body{font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{display:flex;align-items:baseline;gap:12px;padding:14px 0 6px;flex-wrap:wrap}
 header h1{font-size:16px;margin:0;font-weight:600}
 header .sub{color:var(--text-secondary)}
+.hwline{color:var(--text-secondary);font-size:12.5px;margin:0 0 6px}.hwline b{color:var(--text);font-weight:600}
 .filters{position:sticky;top:0;z-index:5;background:var(--page);padding:8px 0;border-bottom:1px solid var(--border);
  display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 .fgroup{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
@@ -422,6 +478,7 @@ tbody tr:hover td{background:#242424}
 <div id="loading">Loading…</div>
 <div id="app" style="display:none">
 <header><h1>Resource monitor</h1><span class="sub" id="sub"></span></header>
+<div class="hwline" id="hw"></div>
 <div class="filters" id="filters"></div>
 <div class="tiles" id="tiles"></div>
 <div class="card"><div class="head"><span class="title">Timeline</span><span class="unit">episodes, LLM calls, root actions per process group, GPU throttling</span>
@@ -490,7 +547,7 @@ class Chart{
   const p=this.p,keys=this.keys(),i0=Math.max(0,lb(T,R[0])-1),i1=Math.min(N-1,lb(T,R[1])+1);
   let lo=Infinity,hi=-Infinity;for(const k of keys){const a=D.series[p.id+'|'+k];for(let i=i0;i<=i1;i++){const v=a[i];if(v==null)continue;if(v<lo)lo=v;if(v>hi)hi=v}}
   this.empty=!isFinite(lo);if(this.empty){lo=0;hi=1}
-  if(p.zero)lo=Math.min(0,lo);if(p.max!=null)hi=Math.max(hi,p.max>hi?Math.min(p.max,hi*1.05||1):hi);if(hi===lo)hi=lo+1;
+  if(p.zero)lo=Math.min(0,lo);if(p.max!=null)hi=Math.max(hi,p.max>hi?Math.min(p.max,hi*1.05||1):hi);if(hi===lo)hi=lo+1;if(p.cap!=null&&p.cap<=hi*2.5)hi=Math.max(hi,p.cap);
   if(!p.zero){const pad=(hi-lo)*.08;lo-=pad;hi+=pad}
   const st=niceStep(hi-lo,3);lo=Math.floor(lo/st)*st;hi=Math.ceil(hi/st)*st;if(p.max!=null&&hi>p.max&&p.max>=lo+st)hi=Math.max(hi,p.max);
   this.lo=lo;this.hi=hi;const Y=v=>M.t+(1-(v-lo)/(hi-lo))*(hh-M.t-M.b);this.Y=Y;
@@ -501,6 +558,7 @@ class Chart{
   for(let v=lo;v<=hi+st*1e-6;v+=st){const y=Math.round(Y(v))+.5;c.beginPath();c.moveTo(M.l,y);c.lineTo(w-M.r,y);c.stroke();c.fillText(fmt(v,p.unit),M.l-6,y)}
   c.textAlign='center';c.textBaseline='top';const ts=timeStep(R[1]-R[0],w-M.l-M.r);for(let t=Math.ceil(R[0]/ts)*ts;t<=R[1];t+=ts){const x=this.x(t);c.fillText(fmtT(+t.toFixed(1)),x,hh-M.b+4)}
   c.strokeStyle=css('--axis');c.beginPath();c.moveTo(M.l,Math.round(Y(Math.max(lo,0)))+.5);c.lineTo(w-M.r,Math.round(Y(Math.max(lo,0)))+.5);c.stroke();
+  if(p.cap!=null&&p.cap>=lo&&p.cap<=hi){const y=Math.round(Y(p.cap))+.5;c.setLineDash([6,4]);c.strokeStyle='#d97706';c.beginPath();c.moveTo(M.l,y);c.lineTo(w-M.r,y);c.stroke();c.setLineDash([]);c.fillStyle='#d97706';c.textAlign='right';c.textBaseline='bottom';c.fillText('capacity '+fmt(p.cap,p.unit),w-M.r-4,y-1)}
   if(ovl.episodes){c.setLineDash([3,3]);c.strokeStyle='#5a5a5a';for(const e of D.episodes)for(const t of[e[0],e[1]])if(t>=R[0]&&t<=R[1]){const x=Math.round(this.x(t))+.5;c.beginPath();c.moveTo(x,M.t);c.lineTo(x,hh-M.b);c.stroke()}c.setLineDash([])}
   c.save();c.beginPath();c.rect(M.l,0,w-M.l-M.r,hh);c.clip();c.lineWidth=1.5;c.lineJoin='round';
   for(const k of keys){const a=D.series[p.id+'|'+k];c.strokeStyle=pcolor(p,k);c.beginPath();let col=null,mn,mx,first,last,started=false;
@@ -514,7 +572,7 @@ class Chart{
   if(sel){const a=this.x(Math.min(sel[0],sel[1])),b=this.x(Math.max(sel[0],sel[1]));c.fillStyle='rgba(51,140,237,.15)';c.fillRect(a,M.t,b-a,hh-M.t-M.b)}
   if(hoverT!=null&&hoverT>=R[0]&&hoverT<=R[1]){const i=nearest(hoverT),x=Math.round(this.x(T[i]))+.5;c.strokeStyle='#bdbdbd';c.lineWidth=1;c.beginPath();c.moveTo(x,M.t);c.lineTo(x,hh-M.b);c.stroke();
    if(this.Y)for(const k of this.keys()){const v=D.series[this.p.id+'|'+k][i];if(v==null)continue;c.fillStyle=pcolor(this.p,k);c.strokeStyle=css('--surface-1');c.lineWidth=2;c.beginPath();c.arc(x,this.Y(v),3.5,0,7);c.fill();c.stroke()}}}
- tip(i){const p=this.p,rows=[];for(const k of this.keys()){const v=D.series[p.id+'|'+k][i];rows.push([pcolor(p,k),fmt(v,p.unit),k])}return rows}
+ tip(i){const p=this.p,rows=[];for(const k of this.keys()){const v=D.series[p.id+'|'+k][i];rows.push([pcolor(p,k),fmt(v,p.unit)+(p.cap&&v!=null?' · '+sig(100*v/p.cap)+'% of '+fmt(p.cap,p.unit):''),k])}return rows}
 }
 function nearest(t){let i=lb(T,t);if(i>=N)i=N-1;if(i>0&&Math.abs(T[i-1]-t)<Math.abs(T[i]-t))i--;return i}
 // pointer: crosshair, drag-zoom, double-click reset, shared by charts and timeline
@@ -589,7 +647,10 @@ function tiles(){const el=document.getElementById('tiles');el.replaceChildren();
  el.append(tile('LLM calls',String(llm.length),si(pt)+' prompt · '+si(gt)+' generated tokens'));
  for(const g of D.dims.gpu){if(off.gpu.has(g))continue;const u=stat('gutil|'+g,a,b,mean),thr=stat('_thr|'+g,a,b,mean),tm=stat('gtemp|'+g,a,b,max),sm=stat('gsm|'+g,a,b,mean);
   const pct=thr==null?null:thr*100;const st=pct==null?null:pct>5?['critical',sig(pct)+'% of time thermal/HW-throttled']:pct>0?['warning',sig(pct)+'% of time throttled']:['good','no thermal throttling'];
-  el.append(tile(g+' utilization',u==null?'–':sig(u)+'%','peak '+(tm==null?'–':tm+' °C')+' · mean SM '+(sm==null?'–':sig(sm)+' MHz'),st))}
+  const gi=((D.hardware&&D.hardware.gpus)||[]).find(x=>'GPU '+x.index===g),gm=stat('gmem|'+g,a,b,max);
+  el.append(tile(g+' utilization'+(gi&&gi.name?' · '+gi.name:''),u==null?'–':sig(u)+'%',(gm!=null?'peak memory '+bin(gm)+(gi&&gi.mem_total?' of '+bin(gi.mem_total):'')+' · ':'')+'peak '+(tm==null?'–':tm+' °C')+' · mean SM '+(sm==null?'–':sig(sm)+' MHz')+(gi&&gi.max_sm_mhz?' of '+gi.max_sm_mhz:''),st))}
+ {let cs=null;for(const g of D.dims.group){if(off.group.has(g))continue;const m=stat('cpu|'+g,a,b,mean);if(m!=null)cs=(cs||0)+m}const hc=(D.hardware&&D.hardware.cpu)||{};
+  if(cs!=null)el.append(tile('CPU used (mean)',sig(cs)+' cores',hc.job_cores?'of '+hc.job_cores+' allocated to the job'+(hc.node_cores?' · the node has '+hc.node_cores:''):'selected groups'))}
  const cm=stat('cgmem|current',a,b,max),cx=stat('cgmem|max',a,b,max);if(cm!=null){const fr=cx?cm/cx:null;
   el.append(tile('Job memory peak',bin(cm),cx?'of '+bin(cx)+' cgroup limit':'',fr==null?null:fr>.9?['serious',sig(fr*100)+'% of limit']:['good',sig(fr*100)+'% of limit']))}
  let dw=0,dr=0;for(const g of D.dims.group){if(off.group.has(g))continue;dw+=integ('diskw|'+g,a,b)||0;dr+=integ('diskr|'+g,a,b)||0}
@@ -634,6 +695,7 @@ async function load(){const b64=document.getElementById('data').textContent.trim
 load().then(d=>{D=d;T=D.t;N=T.length;FULL=[T[0],T[N-1]];R=FULL.slice();
  document.getElementById('loading').remove();document.getElementById('app').style.display='';
  document.getElementById('sub').textContent=D.run+(D.host?'  ·  '+D.host:'')+'  ·  '+N+' samples every '+D.period+' s'+(D.gaps.length?'  ·  '+D.gaps.length+' sampler gaps':'')+(D.hw&&D.hw.reason?'  ·  HW counters off: '+D.hw.reason:'');
+ {const hw=document.getElementById('hw');if(D.hardware_text){hw.append(h('b',{},'Hardware: '),D.hardware_text)}}
  buildFilters();TL.build();
  const io=new IntersectionObserver(es=>{for(const e of es){if(e.isIntersecting){visible.add(e.target);const c=e.target._chart;if(c&&c.dirty)c.draw()}else visible.delete(e.target)}},{rootMargin:'300px'});
  const host=document.getElementById('sections');let sec=null,grid=null;

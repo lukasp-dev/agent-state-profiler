@@ -25,6 +25,7 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
+from agent_state_profiler.opnames import canon
 
 CATEGORIES = [
     ('memory.retrieval', 'memory.retrieval'), ('memory.update', 'memory.update'),
@@ -88,7 +89,7 @@ def analyse(run):
             checks[k + '_s'] = round(checks.get(k + '_s', 0) + e.get('duration_ns', 0) / 1e9, 3)
             continue
         if k == 'action_start':
-            acts[e['action_id']] = dict(id=e['action_id'], op=e['operation'], pid=e['pid'], t0=e['mono_ns'],
+            acts[e['action_id']] = dict(id=e['action_id'], op=canon(e['operation']), pid=e['pid'], t0=e['mono_ns'],
                                         parent=e.get('parent_action_id'), remote=e.get('remote_parent_action_id'))
         elif k in ('action_end', 'action_error') and e.get('action_id') in acts:
             a = acts[e['action_id']]

@@ -1,4 +1,4 @@
-import { Run } from '../data'
+import { Run, gib } from '../data'
 
 function Tile({ k, v }: { k: string; v: string }) {
   return <div className="tile"><div className="k">{k}</div><div className="v">{v}</div></div>
@@ -7,6 +7,7 @@ function Tile({ k, v }: { k: string; v: string }) {
 export default function Summary({ run: r }: { run: Run }) {
   const ok = r.steps.filter((s) => s.reward).length
   const d = r.labeler?.label_delay_ms
+  const hw = r.hardware
   return (
     <div className="page"><div className="wrap">
       <div className="handle">{r.handle}</div>
@@ -17,6 +18,7 @@ export default function Summary({ run: r }: { run: Run }) {
         {r.host && <span className="chip">{r.host}</span>}
         <span className="chip">{r.status}</span>
       </div>
+      {hw?.text && <p className="hwline"><b>Hardware:</b> {hw.text}</p>}
       <div className="grid">
         {r.steps.length > 0 && <Tile k="Steps correct" v={`${ok} / ${r.steps.length}`} />}
         {r.states != null && <Tile k="States" v={r.states.toLocaleString()} />}
@@ -33,6 +35,31 @@ export default function Summary({ run: r }: { run: Run }) {
             {r.steps.map((s) => (
               <tr key={s.step}><td>{s.step}</td><td>{s.turns}</td>
                 <td className={s.reward ? 'ok' : 'bad'}>{s.reward ? 'correct' : 'wrong'}</td></tr>
+            ))}
+          </tbody></table>
+        </section>
+      )}
+      {hw && (hw.gpus.length > 0 || hw.cpu.node_cores || hw.memory.node_total) && (
+        <section><h3>Machine</h3>
+          <table className="hwtable"><tbody>
+            {hw.gpus.map((g) => (
+              <tr key={g.index}><td>GPU {g.index}</td><td>{g.name ?? 'GPU'}
+                {g.mem_total ? `, ${gib(g.mem_total)}` : ''}{g.power_limit_w ? `, power cap ${Math.round(g.power_limit_w)} W` : ''}
+                {g.max_sm_mhz ? `, SM up to ${g.max_sm_mhz} MHz` : ''}{g.numa != null ? `, NUMA node ${g.numa}` : ''}</td></tr>
+            ))}
+            {(hw.cpu.job_cores || hw.cpu.node_cores) && (
+              <tr><td>CPU</td><td>{hw.cpu.job_cores && hw.cpu.node_cores ? `${hw.cpu.job_cores} of the node's ${hw.cpu.node_cores} cores allocated to the job`
+                : `${hw.cpu.job_cores ?? hw.cpu.node_cores} cores`}{hw.cpu.model ? ` · ${hw.cpu.model}` : ''}{hw.cpu.numa_nodes ? ` · ${hw.cpu.numa_nodes} NUMA nodes` : ''}</td></tr>
+            )}
+            {(hw.memory.cgroup_limit || hw.memory.node_total) && (
+              <tr><td>Memory</td><td>{hw.memory.cgroup_limit ? `${gib(hw.memory.cgroup_limit)} job limit` : ''}
+                {hw.memory.cgroup_limit && hw.memory.node_total ? ' of ' : ''}{hw.memory.node_total ? `${gib(hw.memory.node_total)} on the node` : ''}
+                {hw.memory.swap_total ? ` · swap ${gib(hw.memory.swap_total)}` : ''}</td></tr>
+            )}
+            {Object.entries(hw.servers ?? {}).map(([name, s]) => (
+              <tr key={name}><td>vLLM {name}</td><td>{s.model ?? ''}{s.max_model_len ? ` · ${s.max_model_len.toLocaleString()}-token context` : ''}
+                {s.kv_cache_tokens ? ` · KV cache ${s.kv_cache_tokens.toLocaleString()} tokens${s.kv_cache_gib ? ` (${s.kv_cache_gib.toPrecision(3)} GiB)` : ''}` : ''}
+                {s.max_concurrency ? ` · ${s.max_concurrency.toPrecision(3)} full-length requests fit` : ''}{s.weights_gib ? ` · weights ${s.weights_gib.toPrecision(3)} GiB` : ''}</td></tr>
             ))}
           </tbody></table>
         </section>

@@ -112,22 +112,40 @@ def _is_stream(r):
 class _StreamEnd:
     """Proxy for a streamed chat completion: collects the text and usage of the chunks and
     calls done(summary) once, when the stream is exhausted, closed or dropped. summary looks
-    like a non-streamed completion (choices[0].message.content, usage)."""
+    like a non-streamed completion (choices[0].message.content, usage).
+    It also keeps when the text arrived (summary.timeline): points [ms since the stream
+    started, answer chars so far, reasoning chars so far], one at most every
+    ASP_STREAM_POINT_MS (50) ms plus the first and last chunk, so the time of any part of the
+    output can be read off (analysis/trace_export.py)."""
+    STEP_NS=int(float(os.environ.get('ASP_STREAM_POINT_MS','50'))*1e6)
     def __init__(self,stream,done):
         self._s,self._done,self._parts,self._usage,self._ended,self._finish=stream,done,[],None,False,None
+        self._t0=time.monotonic_ns();self._nc=0;self._nr=0;self._pts=[];self._last=-1
     def _collect(self,c):
         try:
+            got=False
             for ch in (getattr(c,'choices',None) or []):
-                t=getattr(getattr(ch,'delta',None),'content',None)
-                if t:self._parts.append(t)
+                d=getattr(ch,'delta',None)
+                t=getattr(d,'content',None)
+                if t:self._parts.append(t);self._nc+=len(t);got=True
+                r=getattr(d,'reasoning_content',None) or getattr(d,'reasoning',None)
+                if isinstance(r,str) and r:self._nr+=len(r);got=True
                 if getattr(ch,'finish_reason',None):self._finish=ch.finish_reason
+            if got:
+                now=time.monotonic_ns()-self._t0
+                if not self._pts or now-self._last>=self.STEP_NS:
+                    self._pts.append([round(now/1e6,1),self._nc,self._nr]);self._last=now
+                else:self._tail=[round(now/1e6,1),self._nc,self._nr]
             if getattr(c,'usage',None) is not None:self._usage=c.usage
         except Exception:pass
     def _end(self):
         if self._ended:return
         self._ended=True
+        tail=getattr(self,'_tail',None)
+        if tail and (not self._pts or tail[0]>self._pts[-1][0]):self._pts.append(tail)
         from types import SimpleNamespace as NS
-        try:self._done(NS(choices=[NS(message=NS(content=''.join(self._parts)),finish_reason=self._finish)],usage=self._usage))
+        try:self._done(NS(choices=[NS(message=NS(content=''.join(self._parts)),finish_reason=self._finish)],usage=self._usage,
+                          timeline={'t0_mono_ns':self._t0,'points':self._pts}))
         except Exception:pass
     def __iter__(self):return self
     def __next__(self):
@@ -181,7 +199,8 @@ def observe(cls,name,label=None,include_self=False,around=None,light=False):
                         try:extra.update(finish(summary))
                         except Exception as e:extra['around_error']=repr(e)
                     event('action_end',action_id=aid,result={'stream':True,'content':summary.choices[0].message.content,
-                          'usage':(summary.usage.model_dump() if hasattr(summary.usage,'model_dump') else safe(summary.usage))},context={},**extra)
+                          'usage':(summary.usage.model_dump() if hasattr(summary.usage,'model_dump') else safe(summary.usage))},context={},
+                          stream_timeline=getattr(summary,'timeline',None),**extra)
                 return _StreamEnd(result,done)
             extra=_ac.end(snap)
             if finish:

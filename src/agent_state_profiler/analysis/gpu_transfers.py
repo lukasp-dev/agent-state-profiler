@@ -27,6 +27,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from agent_state_profiler.analysis.critical_path import load, roles_of
+from agent_state_profiler.opnames import canon
 
 
 def export(rep):
@@ -106,7 +107,7 @@ def calls_for(server, events):
     starts, calls = {}, []
     want = 'LLM.' if server == 'llm' else 'embedding.'
     for e in events:
-        if e['kind'] == 'action_start' and (e.get('operation') or '').startswith(want):
+        if e['kind'] == 'action_start' and (canon(e.get('operation')) or '').startswith(want):
             starts[e['action_id']] = e
         elif e['kind'] in ('action_end', 'action_error') and e.get('action_id') in starts:
             s = starts.pop(e['action_id'])

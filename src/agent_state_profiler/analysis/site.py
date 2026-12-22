@@ -11,8 +11,9 @@ writes, in --out:
 
   site.json        where the run list is; encryption parameters when encrypted
   runs.json        one record per run (handle, date, workload, label, job, status, step
-                   results, counts, which views exist and the file of each)
-  runs/<handle>/{graph,resources}.html, report.md   copies of the run's views
+                   results, counts, hardware (analysis/hardware.py), which views exist and
+                   the file of each)
+  runs/<handle>/{graph,resources}.html, report.md, turns.json   copies of the run's views
 
 --build first makes the views a run is missing, where its data allows it: state_graph.json
 (from its trace), then state_graph_view.html and resource_view.html. Without --build only
@@ -41,6 +42,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from agent_state_profiler.analysis.hardware import hardware
 
 VIEWS = {'graph': 'state_graph_view.html', 'resources': 'resource_view.html'}
 NAME = re.compile(r'^(\d{8})-(\d{6})_(.+?)(?:_(\d+))?$')
@@ -68,17 +70,28 @@ def build(d):
     done, py = [], sys.executable
     has_trace = any(d.glob('trace*.jsonl'))
     steps = []
-    if has_trace and not (d / 'state_graph.json').exists():
+    # a run whose trace has no state events cannot get a state graph: remembered in
+    # .site-no-state-graph so later updates do not try again
+    if has_trace and not (d / 'state_graph.json').exists() and not (d / '.site-no-state-graph').exists():
         steps.append(('state_graph.json', 'agent_state_profiler.analysis.state_graph'))
     if not (d / VIEWS['graph']).exists():
         steps.append((VIEWS['graph'], 'agent_state_profiler.analysis.graph_view'))
     if not (d / VIEWS['resources']).exists() and (d / 'resources.jsonl').exists():
         steps.append((VIEWS['resources'], 'agent_state_profiler.analysis.resource_view'))
+    if has_trace and not (d / 'turn_table.json').exists() and not (d / '.site-no-turns').exists():
+        steps.append(('turn_table.json', 'agent_state_profiler.analysis.turn_table'))
+    if has_trace and not (d / 'mem0_ops.json').exists() and not (d / '.site-no-mem0').exists():
+        steps.append(('mem0_ops.json', 'agent_state_profiler.analysis.mem0_ops'))
     for out, mod in steps:
         if out == VIEWS['graph'] and not (d / 'state_graph.json').exists():
-            done.append(f'{out}: no state_graph.json')
             continue
         r = subprocess.run([py, '-m', mod, str(d)], capture_output=True, text=True, timeout=3600)
+        if out == 'mem0_ops.json' and r.returncode != 0:
+            (d / '.site-no-mem0').write_text((r.stderr.strip().splitlines() or ['failed'])[-1] + '\n')
+        if out == 'turn_table.json' and r.returncode != 0:
+            (d / '.site-no-turns').write_text((r.stderr.strip().splitlines() or ['failed'])[-1] + '\n')
+        if out == 'state_graph.json' and r.returncode != 0 and 'no state_access events' in r.stderr:
+            (d / '.site-no-state-graph').write_text(r.stderr.strip().splitlines()[-1] + '\n')
         done.append(f'{out}: ' + ('built' if r.returncode == 0 else f'failed ({r.stderr.strip().splitlines()[-1:]})'))
     return done
 
@@ -130,6 +143,8 @@ def summary(d):
     rec['os_requests'] = a.get('requests')
     lab = a.get('runtime_labeler') or a.get('classifier') or {}
     rec['labeler'] = {k: lab.get(k) for k in ('segments_asked', 'segments_failed', 'label_delay_ms')} if lab else None
+    hw = hardware(d)
+    rec['hardware'] = hw if hw.get('text') else None
     gc = _json(d / 'gpu_check.json')
     rec['gpu_check'] = None if gc is None else dict(ok=gc.get('ok'), gpus=[
         dict(i=x['device'], clock=x['sm_clock_mhz'], max_clock=x['max_sm_clock_mhz'], temp=x['max_temp_c'],
@@ -202,7 +217,7 @@ def main():
                 print(f'{d.name}: {msg}', flush=True)
         rec = summary(d)
         rec['views'], rec['files'] = [], {}
-        for view, fname in list(VIEWS.items()) + [('report', 'report.md')]:
+        for view, fname in list(VIEWS.items()) + [('report', 'report.md'), ('turns', 'turn_table.json'), ('mem0', 'mem0_ops.json')]:
             if (d / fname).exists():
                 ext = fname.rsplit('.', 1)[1]
                 rec['files'][view] = vault.put(f'runs/{d.name}/{view}.{ext}', (d / fname).read_bytes())

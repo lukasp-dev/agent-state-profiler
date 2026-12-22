@@ -13,11 +13,12 @@ All backends (the server's common interface)
   memory.update.<backend>     add_chunk: write a chunk into memory
   memory.retrieval.<backend>  wrap_user_prompt: retrieve and build the memory context
   memory.footprint.<backend>  footprint_bytes (size probe, called by the server)
-  embedding.openai            any OpenAI-SDK embeddings.create in the server process
+  embedding.http              any OpenAI-SDK embeddings.create in the server process (the HTTP
+                              request to the embedding server; 'embedding.openai' before 2026-12-21)
   LLM.chat.completions.create any OpenAI-SDK chat call (trace.install_llm_observer)
 
 Mem0 (vendored)               mem0.add / mem0.search / mem0._add_to_vector_store,
-                              qdrant.<op>, embedding.local, mem0.sqlite.add_history / get_history
+                              qdrant.<op>, mem0.embed (was embedding.local), mem0.sqlite.add_history / get_history
 Letta / MemGPT (vendored)     letta.agent.step (one send_message turn), letta.agent.inner_step
                               (one LLM round), letta.agent.llm (_get_ai_reply), letta.tool
                               (execute_tool_and_persist_state; args keep the tool name),
@@ -62,7 +63,7 @@ def _generic(module, cls_name):
 
 def _embeddings():
     from openai.resources.embeddings import Embeddings
-    observe(Embeddings, 'create', 'embedding.openai', light=True)
+    observe(Embeddings, 'create', 'embedding.http', light=True)
 
 
 def step_query(q):
@@ -88,7 +89,7 @@ def _mem0():
     # Mem0's history table (SQLite in TMPDIR): one write per ADD / UPDATE / DELETE
     observe(SQLiteManager, 'add_history', 'mem0.sqlite.add_history', light=True)
     observe(SQLiteManager, 'get_history', 'mem0.sqlite.get_history', light=True)
-    observe(OpenAIEmbedding, 'embed', 'embedding.local')
+    observe(OpenAIEmbedding, 'embed', 'mem0.embed')
     observe(Memory, 'add', 'mem0.add', around=st.combine(_mem0_add_around, st.around_mem0_add))
     observe(Memory, 'search', 'mem0.search', around=st.around_mem0_search)
     if os.environ.get('ASP_MEMORY_QUERY') == 'step':
