@@ -8,7 +8,8 @@ trace-*.jsonl and as nsys) and time_ns (wall clock).
 
   procs   one entry per process of the job tree, with its group (llm, embed, runner,
           memory, env, webshop, java, job): rss/pss/swap bytes, minor/major page faults,
-          utime/stime ticks, voluntary/involuntary context switches, threads, and
+          utime/stime ticks, voluntary/involuntary context switches (summed over the
+          process's threads; main thread only before 2026-12-22), threads, and
           /proc/<pid>/io (rchar/wchar: all read/write syscalls incl. sockets and pipes;
           read_bytes/write_bytes: bytes that reached storage). Counters of a process
           that exits disappear with it, so always diff per pid.
@@ -149,6 +150,29 @@ def _cgroup(d):
     return rec
 
 
+def _ctxt_switches(pid):
+    """vcsw / nvcsw summed over every thread of the process. /proc/<pid>/status counts the main
+    thread only, which for vLLM's engine (60+ threads) missed most switches before 2026-12-22;
+    /proc/<pid>/task/<tid>/status has each thread's. ~20 us per thread."""
+    v = n = 0
+    try:
+        tids = os.listdir(f'/proc/{pid}/task')
+    except OSError:
+        return {'vcsw': None, 'nvcsw': None}
+    for tid in tids:
+        try:
+            with open(f'/proc/{pid}/task/{tid}/status') as f:
+                for line in f:
+                    if line.startswith('voluntary_ctxt_switches:'):
+                        v += int(line.split()[1])
+                    elif line.startswith('nonvoluntary_ctxt_switches:'):
+                        n += int(line.split()[1])
+                        break
+        except (OSError, ValueError):
+            continue                  # a thread that exited between listdir and open
+    return {'vcsw': v, 'nvcsw': n}
+
+
 def _proc(pid):
     rec = {}
     try:
@@ -158,10 +182,9 @@ def _proc(pid):
                    threads=int(r[17]), start_ticks=int(r[19]))
     except (OSError, ValueError, IndexError):
         return None
-    st = _kv_file(f'/proc/{pid}/status', ('VmRSS', 'VmSwap', 'VmHWM', 'voluntary_ctxt_switches',
-                                          'nonvoluntary_ctxt_switches'))
-    rec.update(rss=st.get('VmRSS', 0) * 1024, swap=st.get('VmSwap', 0) * 1024, hwm=st.get('VmHWM', 0) * 1024,
-               vcsw=st.get('voluntary_ctxt_switches'), nvcsw=st.get('nonvoluntary_ctxt_switches'))
+    st = _kv_file(f'/proc/{pid}/status', ('VmRSS', 'VmSwap', 'VmHWM'))
+    rec.update(rss=st.get('VmRSS', 0) * 1024, swap=st.get('VmSwap', 0) * 1024, hwm=st.get('VmHWM', 0) * 1024)
+    rec.update(_ctxt_switches(pid))
     io = {}
     try:
         for line in open(f'/proc/{pid}/io'):

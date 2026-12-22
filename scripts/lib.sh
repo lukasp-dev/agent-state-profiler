@@ -74,7 +74,7 @@ load_site() {
     : "${ASP_LLM_MODEL:?set ASP_LLM_MODEL (path to Qwen3-32B-FP8) in configs/site.env}"
     : "${ASP_EMBED_MODEL:?set ASP_EMBED_MODEL (path to Qwen3-Embedding-0.6B) in configs/site.env}"
     # ASP_LLM_EXTRA_ARGS: extra vLLM flags for the LLM server (word-split), e.g. --language-model-only
-    : "${ASP_VLLM_TP:=1}" "${ASP_LLM_GPU_UTIL:=0.75}" "${ASP_EMBED_GPU_UTIL:=0.15}" "${ASP_MAX_MODEL_LEN:=32768}"
+    : "${ASP_VLLM_TP:=1}" "${ASP_LLM_GPU_UTIL:=0.75}" "${ASP_EMBED_GPU_UTIL:=0.05}" "${ASP_MAX_MODEL_LEN:=32768}"
     # Model family (chat template, reasoning/tool parsers, native context) and the name the
     # LLM is served under (what every config's model_name must say). Inferred from the path.
     if [[ -z "${ASP_LLM_FAMILY:-}" ]]; then
@@ -120,6 +120,48 @@ load_site() {
     return 0
 }
 
+# Private network namespace (ASP_NETNS=1). /proc/net/dev is per network namespace, not per
+# process or cgroup, so on a shared node the host's lo carries every job's loopback traffic
+# (1 MB/s before this job had a single server up, 2026-12-21) and there is no way to pick
+# this job's IPC out of it. enter_netns re-runs the calling script inside `unshare -Urn`: a
+# user + network namespace that needs no privileges (uid 0 inside is the user outside; the
+# cluster's util-linux 2.37 cannot map the user to their own id, so the shell is 'root' inside
+# and tar / cp / rsync are told not to preserve ownership, which would need unmapped ids), with
+# its own lo. Then resources.jsonl's net.lo is exactly this job's IPC (runner <-> memory server
+# <-> env server <-> vLLM, the sampler's /metrics scrapes), and ports cannot collide with other
+# jobs. The outer copy of the script waits for the inner one and then does what needs the
+# network: queue_site_update (sbatch to the controller). Inside there is no route out, so the
+# HF hub, vLLM usage statistics and telemetry are switched off; every server is on 127.0.0.1.
+# Where namespaces are not permitted the run goes on in the host namespace, with a note.
+# On by default (scripts/test_netns.sh passed on an H200 node on 2026-12-22, job 17493331: CUDA,
+# NVML, perf counters, vLLM on 127.0.0.1, no outside route); ASP_NETNS=0 turns it off. Data a
+# run needs must already be on disk: the MemoryArena datasets in the HF cache (HF_HOME), the
+# AMA-Bench files (run_ama_bench.sh downloads them before entering), the staged models.
+#   ASP_IN_NETNS=1   set inside: tells queue_site_update to leave sbatch to the outer copy
+enter_netns() {
+    [[ "${ASP_NETNS:-1}" == 1 && -z "${ASP_IN_NETNS:-}" ]] || return 0
+    local script="${BASH_SOURCE[1]}" rc=0
+    if ! command -v unshare > /dev/null || ! unshare -Urn true 2> /dev/null; then
+        echo "ASP_NETNS=1 but user/network namespaces are not permitted here; running in the host network namespace" >&2
+        return 0
+    fi
+    echo "network namespace: running $(basename "$script") in a private one (lo counts only this job)"
+    echo "host lo before: $(awk '/^ *lo:/{print $2 " bytes, " $3 " packets"}' /proc/net/dev)"
+    export ASP_IN_NETNS=1 HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+    # gpt-oss (the labeler) parses its chat format with openai_harmony, which fetches
+    # o200k_base.tiktoken from openaipublic.blob.core.windows.net unless TIKTOKEN_ENCODINGS_BASE
+    # names a directory holding it (job 17497739 died on this, 2026-12-22). The Python tiktoken
+    # package keeps the same files under TIKTOKEN_CACHE_DIR by hash, so that directory serves both.
+    if [[ -z "${TIKTOKEN_ENCODINGS_BASE:-}" && -f "${TIKTOKEN_CACHE_DIR:-/nonexistent}/o200k_base.tiktoken" ]]; then
+        export TIKTOKEN_ENCODINGS_BASE="$TIKTOKEN_CACHE_DIR"
+    fi
+    [[ -n "${TIKTOKEN_ENCODINGS_BASE:-}" ]] || echo "network namespace: no o200k_base.tiktoken in TIKTOKEN_CACHE_DIR; a gpt-oss server cannot start inside (curl -o \$TIKTOKEN_CACHE_DIR/o200k_base.tiktoken https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken)" >&2
+    unshare -Urn --kill-child bash -c 'ip link set lo up 2> /dev/null || true; exec bash "$@"' _ "$script" "$@" || rc=$?
+    echo "network namespace: inner run exited with $rc"
+    ASP_IN_NETNS= queue_site_update
+    exit "$rc"
+}
+
 # new_run_dir LABEL -> sets OUT, creates it, records host/GPU/commits.
 new_run_dir() {
     OUT="$ASP_RUNS_DIR/$(date +%Y%m%d-%H%M%S)_$1${SLURM_JOB_ID:+_$SLURM_JOB_ID}"
@@ -135,6 +177,7 @@ new_run_dir() {
     # placement: which CPUs, NUMA domains and GPUs this job got (H200 nodes: 2 CPU chips, each
     # split into 2 NUMA domains of 16 cores with 2 GPUs; L3 cache is shared per chip)
     {
+        if [[ -n "${ASP_IN_NETNS:-}" ]]; then echo "network namespace: private (lo counts only this job)"; else echo "network namespace: host (lo is node-wide)"; fi
         echo "job cpus: $(grep Cpus_allowed_list /proc/self/status | cut -f2)"
         echo "job mem nodes: $(grep Mems_allowed_list /proc/self/status | cut -f2)"
         for n in /sys/devices/system/node/node*; do
@@ -210,7 +253,7 @@ cleanup_children() {
     if [[ -n "${ASP_LOCAL_ROOT:-}" && -d "$ASP_LOCAL_ROOT" ]]; then
         local d dest="${ASP_OUT_FINAL:-$OUT}" ok=1
         for d in "$ASP_LOCAL_ROOT"/state/*/; do
-            [[ -d "$d" ]] && { mkdir -p "$dest/$(basename "$d")"; cp -a "$d". "$dest/$(basename "$d")"/; }
+            [[ -d "$d" ]] && { mkdir -p "$dest/$(basename "$d")"; cp -a --no-preserve=ownership "$d". "$dest/$(basename "$d")"/; }
         done
         if [[ -n "${ASP_OUT_FINAL:-}" ]]; then
             phase "copying run output to $ASP_OUT_FINAL"
@@ -228,6 +271,7 @@ cleanup_children() {
 #   ASP_SITE_SLURM_ARGS   sbatch flags (default: this job's --account, -p cpu-small -q inferno)
 queue_site_update() {
     [[ "${ASP_SITE_UPDATE:-1}" == 1 && -n "${SLURM_JOB_ID:-}" ]] || return 0
+    [[ -z "${ASP_IN_NETNS:-}" ]] || { echo "run site update: left to the outer script (no network in the namespace)"; return 0; }
     [[ -s "${ASP_SITE_PASSWORD_FILE:-$HOME/.config/asp-site/password}" ]] || return 0
     [[ -f "$HOME/.local/share/com.vercel.cli/auth.json" ]] || { phase "run site: no Vercel login; not updated"; return 0; }
     local acct id
@@ -288,7 +332,9 @@ setup_local_disk() {
     fi
     top=$(tar -tf "$ASP_VENV_TAR" 2>/dev/null | head -1 | cut -d/ -f1 || true)
     phase "unpacking $ASP_VENV_TAR to $ASP_LOCAL_ROOT"
-    tar -C "$ASP_LOCAL_ROOT" -xf "$ASP_VENV_TAR" || { phase "unpack failed; using $ASP_PYTHON"; return 0; }
+    # --no-same-owner: inside a user namespace (ASP_NETNS) the shell is uid 0, and tar would then
+    # try to give every file the archive's uid, which has no mapping there (EINVAL, 137k lines)
+    tar --no-same-owner -C "$ASP_LOCAL_ROOT" -xf "$ASP_VENV_TAR" || { phase "unpack failed; using $ASP_PYTHON"; return 0; }
     export ASP_PYTHON="$ASP_LOCAL_ROOT/$top/bin/python" PATH="$ASP_LOCAL_ROOT/$top/bin:$PATH"
     phase "venv ready: $ASP_PYTHON"
 }
@@ -304,7 +350,7 @@ setup_local_disk() {
 local_out() {
     [[ "${ASP_LOCAL_OUT:-1}" == 1 && -n "${ASP_LOCAL_ROOT:-}" && -z "${ASP_OUT_FINAL:-}" ]] || return 0
     local lo="$ASP_LOCAL_ROOT/out"
-    mkdir -p "$lo" && cp -a "$OUT/." "$lo/" || { phase "local output: copy to $lo failed; writing to $OUT"; return 0; }
+    mkdir -p "$lo" && cp -a --no-preserve=ownership "$OUT/." "$lo/" || { phase "local output: copy to $lo failed; writing to $OUT"; return 0; }
     # configs written before this point name the run directory for results: point them here
     local f
     for f in "$lo"/config.json "$lo"/configs/*.json; do
@@ -316,7 +362,7 @@ local_out() {
     (
         trap 'exit 0' TERM
         while sleep "${ASP_SYNC_S:-15}"; do
-            rsync -a --append --exclude=.now --exclude='*.sock' "$OUT/" "$ASP_OUT_FINAL/" 2>/dev/null
+            rsync -a --no-owner --no-group --append --exclude=.now --exclude='*.sock' "$OUT/" "$ASP_OUT_FINAL/" 2>/dev/null
         done
     ) &
     CHILDREN+=("$!")
@@ -325,7 +371,7 @@ local_out() {
 # final_sync: full copy of the local run output to the run directory (end of run).
 final_sync() {
     [[ -n "${ASP_OUT_FINAL:-}" && -d "$OUT" ]] || return 0
-    rsync -a --exclude=.now --exclude='*.sock' "$OUT/" "$ASP_OUT_FINAL/" \
+    rsync -a --no-owner --no-group --exclude=.now --exclude='*.sock' "$OUT/" "$ASP_OUT_FINAL/" \
         || { echo "final copy $OUT -> $ASP_OUT_FINAL failed; local output left in $OUT"; return 1; }
 }
 
@@ -448,12 +494,21 @@ wait_health() {  # name url pid [tries of 5 s]
 # ASP_LLM_EAGER=1 adds --enforce-eager to the LLM (no CUDA graphs / torch.compile). The
 #   default (0) was ~1.65x faster decode for a 27B FP8 model (18 -> 30 tok/s); the
 #   embedding server stays eager (small model, its start-up matters more).
+# ASP_EMBED_GPU_UTIL (0.05): the embedding model is 1.1 GiB and, as a pooling model, keeps no
+#   KV cache; the old 0.15 held 21 GiB of an H200 and used 1. vLLM checks the budget against
+#   its measured peak at start-up, so too small a value fails there, not during the run.
+# GPU placement: the LLM takes the first ASP_VLLM_TP visible GPUs. The embedding server goes
+#   to the next visible GPU when the job has one (the run-time labeler's GPU: the labeler is
+#   sized to leave room, see start_labeler), so the agent's GPU serves only the agent and
+#   Mem0's embedding calls never compete with its decode; with no spare GPU it shares the
+#   LLM's. ASP_EMBED_GPU=N forces a visible-GPU index (as in CUDA_VISIBLE_DEVICES, 0-based).
+#   Runs before 2026-12-22 had the embedding server on the LLM's GPU.
 # Start order: by default one after the other, each sizing its KV cache from the GPU
 #   memory still free. With both ASP_LLM_KV_BYTES and ASP_EMBED_KV_BYTES set the KV
 #   caches are fixed and the servers start at the same time. vLLM still checks at start
-#   that free memory >= utilization x total, so ASP_LLM_GPU_UTIL + ASP_EMBED_GPU_UTIL
-#   must fit together; to reuse what a sequential run chose, take the "KV cache"
-#   GiB figures from its vllm.log / vllm-embed.log.
+#   that free memory >= utilization x total, so when the two share a GPU ASP_LLM_GPU_UTIL +
+#   ASP_EMBED_GPU_UTIL must fit together; to reuse what a sequential run chose, take the
+#   "KV cache" GiB figures from its vllm.log / vllm-embed.log.
 # ASP_NSYS=1: run the vLLM server(s) under Nsight Systems (CUDA kernels, memcpy H2D/D2H/
 # D2D with sizes, memsets, NVTX). Only the window from "model servers ready" to job
 # teardown is captured: vLLM's CUDA profiler (--profiler-config profiler=cuda) is
@@ -518,6 +573,19 @@ gpu_check() {
     return 1
 }
 
+# spare_gpu [N] -> the GPU for a server beside the LLM, as a CUDA_VISIBLE_DEVICES value: N if
+# given, else the first visible GPU after the LLM's ASP_VLLM_TP; empty when there is none.
+# CUDA_VISIBLE_DEVICES holds what Slurm gave the job (indices or UUIDs); N indexes into it.
+spare_gpu() {
+    local gpus
+    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-}"
+    if [[ -n "${1:-}" ]]; then
+        if [[ "$1" =~ ^[0-9]+$ && -n "${gpus[$1]:-}" ]]; then echo "${gpus[$1]}"; else echo "$1"; fi
+        return 0
+    fi
+    echo "${gpus[${ASP_VLLM_TP:-1}]:-}"
+}
+
 start_models() {
     # ASP_DRY_RUN=1: stop here, after the run dir and configs are written (no GPU needed).
     if [[ "${ASP_DRY_RUN:-0}" == 1 ]]; then echo "dry run: stopping before model servers; run dir $OUT"; exit 0; fi
@@ -576,11 +644,15 @@ start_models() {
         > "$OUT/vllm.log" 2>&1 &
     llm_pid=$!
     CHILDREN+=("$llm_pid")
+    start_labeler || return 1          # on its own GPU: loads while the LLM does (was after it: +150 s)
     if (( ! parallel )); then
         wait_health LLM "http://127.0.0.1:$ASP_LLM_PORT/health" "$llm_pid" || { tail -60 "$OUT/vllm.log"; return 1; }
     fi
-    phase "starting embedding server"
-    "${embed_nsys[@]}" "$ASP_PYTHON" -m vllm.entrypoints.openai.api_server "${embed_prof[@]}" \
+    local embed_gpu embed_env=()
+    embed_gpu=$(spare_gpu "${ASP_EMBED_GPU:-}")
+    [[ -n "$embed_gpu" ]] && embed_env=(CUDA_VISIBLE_DEVICES="$embed_gpu")
+    if [[ -n "$embed_gpu" ]]; then phase "starting embedding server (visible GPU $embed_gpu, apart from the LLM)"; else phase "starting embedding server (on the LLM GPU)"; fi
+    env "${embed_env[@]}" "${embed_nsys[@]}" "$ASP_PYTHON" -m vllm.entrypoints.openai.api_server "${embed_prof[@]}" \
         --model "$embed_model" --served-model-name Qwen/Qwen3-Embedding-0.6B \
         --host 127.0.0.1 --port "$ASP_EMBED_PORT" --dtype bfloat16 --enforce-eager \
         --gpu-memory-utilization "$ASP_EMBED_GPU_UTIL" "${embed_kv[@]}" --runner pooling --convert embed \
@@ -591,7 +663,7 @@ start_models() {
         wait_health LLM "http://127.0.0.1:$ASP_LLM_PORT/health" "$llm_pid" || { tail -60 "$OUT/vllm.log"; return 1; }
     fi
     wait_health embed "http://127.0.0.1:$ASP_EMBED_PORT/health" "$embed_pid" || { tail -60 "$OUT/vllm-embed.log"; return 1; }
-    start_labeler || return 1
+    wait_labeler || return 1
     drop_model_cache "$llm_model" "$embed_model" "${LABELER_MODEL_DIR:-}"
     start_adapter
     nsys_window start
@@ -605,17 +677,25 @@ start_models() {
 # offline labels come from the same model. If the labeler cannot start (no second GPU, no
 # model, server failed) the job stops here: a run without it has no run-time taxonomy states and no
 # label_timing, which is what these runs are for. ASP_LABELER=off runs without it on purpose.
+# start_labeler launches it right after the LLM server, so the two load at the same time on
+# their own GPUs; wait_labeler, after the embedding server is up, waits for it.
+# It shares its GPU with the embedding server (start_models), so its memory is sized for its
+# real load, not vLLM's default: one short segment per request, at most a few at a time. In a
+# 32-minute shopping run the labeler answered 422 segments with at most 2 requests in flight
+# and used 0.2 % of a 730k-token KV cache; gpt-oss-120b's weights are 65.6 GiB, so 0.55 of an
+# H200 leaves ~8 GiB of KV (100k+ tokens) and the embedding server's 0.15 fits beside it.
 #   ASP_LABELER=off           no labeler
-#   ASP_LABELER_GPU=N         GPU index for it (default: the second visible GPU)
+#   ASP_LABELER_GPU=N         visible-GPU index for it (default: the first GPU after the LLM's)
+#   ASP_LABELER_GPU_UTIL      vLLM --gpu-memory-utilization (default 0.55)
+#   ASP_LABELER_MAX_MODEL_LEN vLLM --max-model-len (default 16384; segments are far shorter)
 #   ASP_LABELER_BASE_URL/_MODEL  an existing server instead (nothing is started)
 start_labeler() {
     [[ "${ASP_LABELER:-llm}" == off ]] && { phase "run-time labeler off"; return 0; }
     [[ -n "${ASP_LABELER_BASE_URL:-}" ]] && { phase "run-time labeler: $ASP_LABELER_BASE_URL"; return 0; }
-    local gpus gpu src model port pid
-    IFS=, read -ra gpus <<< "${CUDA_VISIBLE_DEVICES:-}"
-    gpu="${ASP_LABELER_GPU:-${gpus[1]:-}}"
+    local gpu src model port
+    gpu=$(spare_gpu "${ASP_LABELER_GPU:-}")
     if [[ -z "$gpu" ]]; then
-        echo "run-time labeler: no second GPU (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}); stopping (ASP_LABELER=off to run without it)" >&2
+        echo "run-time labeler: no GPU after the LLM's (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}, TP ${ASP_VLLM_TP:-1}); stopping (ASP_LABELER=off to run without it)" >&2
         return 1
     fi
     src="${ASP_LABELER_MODEL_PATH:-$(dirname "$ASP_LLM_MODEL")/gpt-oss-120b}"
@@ -626,13 +706,22 @@ start_labeler() {
     phase "starting run-time labeler server ($(basename "$src") on GPU $gpu, port $port)"
     CUDA_VISIBLE_DEVICES="$gpu" "$ASP_PYTHON" -m vllm.entrypoints.openai.api_server \
         --model "$model" --served-model-name "asp-labeler/$(basename "$src")" \
-        --host 127.0.0.1 --port "$port" --gpu-memory-utilization 0.85 --max-model-len 32768 \
+        --host 127.0.0.1 --port "$port" --gpu-memory-utilization "${ASP_LABELER_GPU_UTIL:-0.55}" \
+        --max-model-len "${ASP_LABELER_MAX_MODEL_LEN:-16384}" \
         --enable-prefix-caching --reasoning-parser openai_gptoss \
         > "$OUT/vllm-labeler.log" 2>&1 &
-    pid=$!
-    CHILDREN+=("$pid")
-    if wait_health labeler "http://127.0.0.1:$port/health" "$pid"; then
-        export ASP_LABELER_BASE_URL="http://127.0.0.1:$port/v1" ASP_LABELER_MODEL="asp-labeler/$(basename "$src")"
+    LABELER_PID=$!
+    LABELER_URL="http://127.0.0.1:$port"
+    LABELER_NAME="asp-labeler/$(basename "$src")"
+    CHILDREN+=("$LABELER_PID")
+}
+
+# wait_labeler: the server start_labeler launched is up (or was not needed). Exports
+# ASP_LABELER_BASE_URL / ASP_LABELER_MODEL for the adapter daemon.
+wait_labeler() {
+    [[ -n "${LABELER_PID:-}" ]] || return 0
+    if wait_health labeler "$LABELER_URL/health" "$LABELER_PID"; then
+        export ASP_LABELER_BASE_URL="$LABELER_URL/v1" ASP_LABELER_MODEL="$LABELER_NAME"
     else
         tail -30 "$OUT/vllm-labeler.log"
         echo "run-time labeler server failed (see vllm-labeler.log); stopping (ASP_LABELER=off to run without it)" >&2

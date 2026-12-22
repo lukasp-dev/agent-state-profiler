@@ -17,6 +17,7 @@ set -euo pipefail
 ASP_ROOT="${ASP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 . "$ASP_ROOT/scripts/lib.sh"
 load_site
+enter_netns "$@"          # re-runs this script in a private network namespace (lib.sh; ASP_NETNS=0 to skip)
 BACKENDS="${BACKENDS:-bm25 hipporag mem0 letta}"
 export PAPER="${PAPER:-2310.20045}"
 export JUDGE_MODEL="${JUDGE_MODEL:-$ASP_LLM_NAME}"

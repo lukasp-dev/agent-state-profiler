@@ -16,6 +16,7 @@ index, name, power.limit [W], enforced.power.limit [W], power.default_limit [W],
 1, NVIDIA H200, 560.00 W, 560.00 W, 700.00 W, 700.00 W, 1980 MHz, 3201 MHz, [deprecated], Enabled
 """
 PLACEMENT = """\
+network namespace: private (lo counts only this job)
 job cpus: 3,7,11,15,19,23,27,31,33,37,41,45,49,53,57,61
 job mem nodes: 0-3
 node0: cpus 0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60 chip 0
@@ -59,6 +60,7 @@ def test_from_files(tmp_path):
     assert g['power_limit_w'] == 560 and g['max_sm_mhz'] == 1980 and g['max_mem_mhz'] == 3201 and g['numa'] == 3
     assert hw['gpus'][1]['numa'] == 2
     assert hw['cpu'] == {'job_cores': 16, 'numa_nodes': 4, 'node_cores': 64}
+    assert hw['netns'] is True
     assert hw['memory'] == {'node_total': 2163474784256, 'swap_total': 8589930496, 'cgroup_limit': 137438953472}
     s = hw['servers']['llm']
     assert s['model'] == 'qwen3.8-27b-fp8' and s['max_model_len'] == 131072 and s['kv_cache_tokens'] == 300272
@@ -79,4 +81,4 @@ def test_meta_wins(tmp_path):
 
 def test_empty_run(tmp_path):
     hw = hardware(tmp_path)
-    assert hw['gpus'] == [] and hw['text'] == '' and hw['servers'] == {}
+    assert hw['gpus'] == [] and hw['text'] == '' and hw['servers'] == {} and 'netns' not in hw

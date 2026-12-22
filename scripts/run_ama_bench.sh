@@ -40,6 +40,7 @@ if [[ ! -f "$TEST_FILE" ]]; then
     "$ASP_PYTHON" -c "import sys; from huggingface_hub import snapshot_download; snapshot_download('AMA-bench/AMA-bench', repo_type='dataset', local_dir=sys.argv[1])" "$ASP_AMA_BENCH_DATA"
 fi
 [[ -f "$TEST_FILE" ]] || { echo "$TEST_FILE missing after download"; exit 1; }
+enter_netns "$@"          # after the download: no network inside the private namespace (lib.sh)
 
 new_run_dir "ama-bench-${METHOD}${RUN_LABEL:+-$RUN_LABEL}"
 mkdir -p "$OUT/configs" "$OUT/results"

@@ -7,6 +7,8 @@
       host        node name
       gpus        one per visible GPU: index, name, mem_total (bytes), power_limit_w,
                   max_sm_mhz, max_mem_mhz, bus_id, numa (NUMA node of the device, when known)
+      netns       True when the run had its own network namespace (lo = this job's IPC only),
+                  False when it shared the node's; absent for runs before 2026-12-22
       cpu         node_cores (logical CPUs of the node), job_cores (CPUs the job may use),
                   model, numa_nodes, cpu_quota_cores (cgroup cpu.max, when limited)
       memory      node_total, swap_total, cgroup_limit (bytes)
@@ -156,6 +158,9 @@ def _from_placement(run, hw):
     for g in hw['gpus']:
         if g.get('index') in numa:
             _fill(g, 'numa', numa[g['index']])
+    m = re.search(r'^network namespace: (\w+)', txt, re.M)
+    if m:
+        hw['netns'] = m.group(1) == 'private'
     hw['sources'].append('placement.txt')
 
 

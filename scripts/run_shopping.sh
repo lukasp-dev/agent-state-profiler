@@ -10,6 +10,7 @@ set -euo pipefail
 ASP_ROOT="${ASP_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 . "$ASP_ROOT/scripts/lib.sh"
 load_site
+enter_netns "$@"          # re-runs this script in a private network namespace (lib.sh; ASP_NETNS=0 to skip)
 : "${ASP_SHOPPING_DATA:?set ASP_SHOPPING_DATA (product DB + search index) in configs/site.env}"
 : "${ASP_SHOPPING_INPUTS:=$ASP_SHOPPING_DATA/inputs/electronics_item_0}"
 export ASP_SHOPPING_DATA ASP_SHOPPING_INPUTS

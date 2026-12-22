@@ -50,7 +50,7 @@ PANELS = [
     ('pss', 'Memory', 'PSS', 'B', 'group', True, None, 'smaps_rollup, read every 5 s'),
     ('minflt', 'Memory', 'Minor page faults', '/s', 'group', True, None, ''),
     ('majflt', 'Memory', 'Major page faults', '/s', 'group', True, None, ''),
-    ('cgmem', 'Memory', 'Job cgroup memory', 'B', 'fixed', True, None, 'memory.current / max / peak'),
+    ('cgmem', 'Memory', 'Job cgroup memory', 'B', 'fixed', True, None, 'memory.current / max / peak; anon = process memory, file = page cache (reclaimable: staged models, written traces), kernel'),
     ('cgrec', 'Memory', 'Job cgroup reclaim & faults', '/s', 'fixed', True, None, 'memory.stat, pages or events per s'),
     ('psi', 'Memory', 'Pressure stall (PSI, job cgroup)', '%', 'fixed', True, None, 'share of time stalled'),
     ('nodemem', 'Memory', 'Node memory (node-wide)', 'B', 'fixed', True, None, '/proc/meminfo'),
@@ -60,7 +60,7 @@ PANELS = [
     ('diskw', 'Storage', 'Storage writes', 'B/s', 'group', True, None, 'write_bytes: bytes sent to storage'),
     ('sysr', 'Storage', 'read() syscall bytes', 'B/s', 'group', True, None, 'rchar: files, sockets and pipes'),
     ('sysw', 'Storage', 'write() syscall bytes', 'B/s', 'group', True, None, 'wchar: files, sockets and pipes'),
-    ('netrx', 'Network', 'Received', 'B/s', 'iface', True, None, '/proc/net/dev, node-wide; lo carries the job IPC'),
+    ('netrx', 'Network', 'Received', 'B/s', 'iface', True, None, '/proc/net/dev'),
     ('nettx', 'Network', 'Sent', 'B/s', 'iface', True, None, '/proc/net/dev, node-wide'),
     ('netrxp', 'Network', 'Packets received', '/s', 'iface', True, None, ''),
     ('nettxp', 'Network', 'Packets sent', '/s', 'iface', True, None, ''),
@@ -183,6 +183,9 @@ def build(run):
         for k in ('current', 'max', 'peak'):
             if cg.get(k) is not None:
                 put('cgmem', k, i, cg[k])
+        for k in ('anon', 'file', 'kernel'):
+            if (cg.get('stat') or {}).get(k) is not None:
+                put('cgmem', k, i, cg['stat'][k])
         if dt:
             dv = lambda k: max(0, vm.get(k, 0) - pvm.get(k, 0)) / dt
             for k in NODE_SCAN:
@@ -283,7 +286,52 @@ def build(run):
     return dict(run=run.name, host=host, wall0_ns=samples[0]['time_ns'], period=meta.get('period_s', 1.0),
                 t=T, dims=dims, panels=panels, series=series, actions=actions, episodes=episodes,
                 gaps=gaps, hw=meta.get('hw'), cgroup=meta.get('cgroup'), n_samples=n,
-                hardware=hw, hardware_text=hw.get('text') or '')
+                hardware=hw, hardware_text=hw.get('text') or '', shared_node=shared_node(hw))
+
+
+# On a shared node, other jobs reach into some of these numbers. Two ways:
+#   mixed      the counter is node-wide, so other jobs' activity is added to ours
+#   perturbed  the counter is ours, but the hardware behind it is shared (one chip's L3 and
+#              memory controllers, the PCIe fabric, the chassis' power and cooling, the storage
+#              paths), so neighbours can shift the value: our LLC misses rise when they thrash the
+#              cache, our GPU clocks drop when they heat the chassis, our I/O waits on theirs
+# Not listed: what the cpuset and the job's own objects decide (CPU time on our 16 cores,
+# involuntary switches, RSS, GPU memory, KV cache, request counts). The view shows these marks
+# only when the job did not have the node to itself (fewer allocated cores than the node has).
+SHARED = {
+    'netrx': 'mixed', 'nettx': 'mixed', 'netrxp': 'mixed', 'nettxp': 'mixed',
+    'nodemem': 'mixed', 'nodescan': 'mixed', 'nodestall': 'mixed',
+    'ipc': 'perturbed', 'llcbw': 'perturbed', 'llcrd': 'perturbed', 'dtlb': 'perturbed',
+    'gutil': 'perturbed', 'gmutil': 'perturbed', 'gpcierx': 'perturbed', 'gpcietx': 'perturbed',
+    'gpower': 'perturbed', 'gsm': 'perturbed', 'gmemclk': 'perturbed', 'gtemp': 'perturbed',
+    'vptok': 'perturbed', 'vgtok': 'perturbed',
+    'diskr': 'perturbed', 'diskw': 'perturbed', 'sysr': 'perturbed', 'sysw': 'perturbed',
+    'majflt': 'perturbed', 'cgrec': 'perturbed', 'scost': 'perturbed',
+}
+SHARED_WHY = {
+    'net': 'node-wide /proc/net/dev: other jobs\' traffic is added',
+    'node': 'node-wide /proc/meminfo and /proc/vmstat: all jobs on the node',
+    'cache': 'L3 and memory controllers are shared per chip: neighbours\' cache use changes our misses and IPC',
+    'gpu': 'our GPU, but the chassis\' power and cooling are shared: neighbours\' heat lowers our clocks and throughput',
+    'pcie': 'the PCIe fabric of the chip is shared',
+    'io': 'our bytes, but the storage path (Lustre, local disk) is shared: neighbours\' I/O changes our timing',
+    'mem': 'global reclaim: neighbours filling the node\'s RAM can evict our page cache',
+    'sampler': 'CPU and filesystem contention show up as sampler cost',
+}
+SHARED_KIND = {'netrx': 'net', 'nettx': 'net', 'netrxp': 'net', 'nettxp': 'net', 'nodemem': 'node', 'nodescan': 'node',
+               'nodestall': 'node', 'ipc': 'cache', 'llcbw': 'cache', 'llcrd': 'cache', 'dtlb': 'cache',
+               'gutil': 'gpu', 'gmutil': 'gpu', 'gpower': 'gpu', 'gsm': 'gpu', 'gmemclk': 'gpu', 'gtemp': 'gpu',
+               'vptok': 'gpu', 'vgtok': 'gpu', 'gpcierx': 'pcie', 'gpcietx': 'pcie', 'diskr': 'io', 'diskw': 'io',
+               'sysr': 'io', 'sysw': 'io', 'majflt': 'mem', 'cgrec': 'mem', 'scost': 'sampler'}
+
+
+def shared_node(hw):
+    """True when other jobs could run on the node (the job had fewer cores than the node),
+    False when it had the whole node, None when unknown."""
+    cpu = hw.get('cpu') or {}
+    if cpu.get('job_cores') and cpu.get('node_cores'):
+        return cpu['job_cores'] < cpu['node_cores']
+    return None
 
 
 def _annotate(panels, hw):
@@ -328,12 +376,22 @@ def _annotate(panels, hw):
             note = 'full-length requests that fit the KV cache: ' + '; '.join(
                 f"{n}: {x['max_concurrency']:.3g} of {x['max_model_len']:,} tokens" if x.get('max_model_len') else f"{n}: {x['max_concurrency']:.3g}"
                 for n, x in srv.items() if x.get('max_concurrency'))
+        elif p['id'] in ('netrx', 'nettx', 'netrxp', 'nettxp'):
+            note = ('lo is this job alone (private network namespace)' if hw.get('netns') else
+                    'node-wide: on a shared node lo also carries other jobs (1 MB/s before this job had a server up, 2026-12-21)'
+                    if hw.get('netns') is False or hw.get('netns') is None else '')
         elif p['id'] in ('vptok', 'vgtok') and any(x.get('max_model_len') for x in srv.values()):
             note = 'context: ' + '; '.join(f"{n}: {x['max_model_len']:,} tokens" for n, x in srv.items() if x.get('max_model_len'))
         if cap is not None:
             p['cap'] = cap
         if note:
             p['note'] = f"{p['note']} · {note}" if p['note'] else note
+        if p['id'] in SHARED:
+            kind = SHARED_KIND[p['id']]
+            if kind == 'net' and hw.get('netns'):
+                p['shared'], p['shared_why'] = 'perturbed', 'lo is this job alone (private namespace); other interfaces are node-wide'
+            else:
+                p['shared'], p['shared_why'] = SHARED[p['id']], SHARED_WHY[kind]
 
 
 def _trace(run, t0, pid_group):
@@ -421,6 +479,9 @@ header{display:flex;align-items:baseline;gap:12px;padding:14px 0 6px;flex-wrap:w
 header h1{font-size:16px;margin:0;font-weight:600}
 header .sub{color:var(--text-secondary)}
 .hwline{color:var(--text-secondary);font-size:12.5px;margin:0 0 6px}.hwline b{color:var(--text);font-weight:600}
+.badge{display:inline-block;font-size:10.5px;line-height:16px;padding:0 6px;border-radius:8px;margin-left:6px;vertical-align:middle;cursor:help;white-space:nowrap}
+.badge.mixed{background:rgba(220,60,61,.14);color:#c2403f;border:1px solid rgba(220,60,61,.35)}.badge.perturbed{background:rgba(217,119,6,.13);color:#b45f06;border:1px solid rgba(217,119,6,.35)}
+.hwline .badge{margin-left:0;margin-right:4px}
 .filters{position:sticky;top:0;z-index:5;background:var(--page);padding:8px 0;border-bottom:1px solid var(--border);
  display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center}
 .fgroup{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
@@ -479,6 +540,7 @@ tbody tr:hover td{background:#242424}
 <div id="app" style="display:none">
 <header><h1>Resource monitor</h1><span class="sub" id="sub"></span></header>
 <div class="hwline" id="hw"></div>
+<div class="hwline" id="shared"></div>
 <div class="filters" id="filters"></div>
 <div class="tiles" id="tiles"></div>
 <div class="card"><div class="head"><span class="title">Timeline</span><span class="unit">episodes, LLM calls, root actions per process group, GPU throttling</span>
@@ -535,7 +597,7 @@ class Chart{
  constructor(p,host){this.p=p;this.hidden=new Set();this.dirty=true;
   this.leg=h('div',{class:'legend'});this.base=h('canvas');this.ov=h('canvas',{class:'ov'});this.wrap=h('div',{class:'wrap'},this.base,this.ov);
   this.card=h('div',{class:'card'},h('div',{class:'head'},h('span',{class:'title'},p.title),h('span',{class:'unit'},p.unit?'('+p.unit+')':''),
-   h('span',{class:'note'},p.note||'')),this.leg,this.wrap);host.append(this.card);this.card._chart=this;
+   (p.shared&&sharedOn())?badge(p.shared,p.shared_why):h('span',{}),h('span',{class:'note'},p.note||'')),this.leg,this.wrap);host.append(this.card);this.card._chart=this;
   for(const k of p.keys){const s=h('span',{},h('b',{style:'border-color:'+pcolor(p,k)}),k);s.dataset.k=k;
    s.onclick=()=>{this.hidden.has(k)?this.hidden.delete(k):this.hidden.add(k);s.classList.toggle('off');this.dirty=true;this.draw()};this.leg.append(s)}
   attachPointer(this.ov,this)}
@@ -639,7 +701,9 @@ function integ(key,a,b){const s=D.series[key];if(!s)return null;let tot=0,any=fa
  for(let i=Math.max(1,i0);i<Math.min(N,i1+1);i++){const v=s[i];if(v==null)continue;const lo=Math.max(a,T[i-1]),hi=Math.min(b,T[i]);if(hi>lo){tot+=v*(hi-lo);any=true}}return any?tot:null}
 function stat(key,a,b,fn){const s=D.series[key];if(!s)return null;const i0=lb(T,a),i1=Math.min(N-1,lb(T,b));let acc=[];for(let i=i0;i<=i1;i++)if(s[i]!=null)acc.push(s[i]);return acc.length?fn(acc):null}
 const mean=a=>a.reduce((x,y)=>x+y,0)/a.length,max=a=>Math.max(...a);
-function tile(k,v,d,status){const t=h('div',{class:'tile'},h('div',{class:'k'},k),h('div',{class:'v'},v));if(d)t.append(h('div',{class:'d'},d));
+function badge(kind,why){return h('span',{class:'badge '+kind,title:why},kind==='mixed'?'node-wide: others included':'shared hardware')}
+function sharedOn(){return D.shared_node!==false}
+function tile(k,v,d,status,shared){const t=h('div',{class:'tile'},h('div',{class:'k'},k,(shared&&sharedOn())?badge(shared[0],shared[1]):''),h('div',{class:'v'},v));if(d)t.append(h('div',{class:'d'},d));
  if(status){const[lvl,txt]=status,icon={good:'✓',warning:'!',serious:'!',critical:'✕'}[lvl];t.append(h('div',{class:'status'},h('i',{style:'background:'+css('--'+lvl)},icon),txt))}return t}
 function tiles(){const el=document.getElementById('tiles');el.replaceChildren();const[a,b]=R;
  el.append(tile('Range',fmtDur(b-a),wall(a)+' → '+wall(b)));
@@ -648,14 +712,17 @@ function tiles(){const el=document.getElementById('tiles');el.replaceChildren();
  for(const g of D.dims.gpu){if(off.gpu.has(g))continue;const u=stat('gutil|'+g,a,b,mean),thr=stat('_thr|'+g,a,b,mean),tm=stat('gtemp|'+g,a,b,max),sm=stat('gsm|'+g,a,b,mean);
   const pct=thr==null?null:thr*100;const st=pct==null?null:pct>5?['critical',sig(pct)+'% of time thermal/HW-throttled']:pct>0?['warning',sig(pct)+'% of time throttled']:['good','no thermal throttling'];
   const gi=((D.hardware&&D.hardware.gpus)||[]).find(x=>'GPU '+x.index===g),gm=stat('gmem|'+g,a,b,max);
-  el.append(tile(g+' utilization'+(gi&&gi.name?' · '+gi.name:''),u==null?'–':sig(u)+'%',(gm!=null?'peak memory '+bin(gm)+(gi&&gi.mem_total?' of '+bin(gi.mem_total):'')+' · ':'')+'peak '+(tm==null?'–':tm+' °C')+' · mean SM '+(sm==null?'–':sig(sm)+' MHz')+(gi&&gi.max_sm_mhz?' of '+gi.max_sm_mhz:''),st))}
+  el.append(tile(g+' utilization'+(gi&&gi.name?' · '+gi.name:''),u==null?'–':sig(u)+'%',(gm!=null?'peak memory '+bin(gm)+(gi&&gi.mem_total?' of '+bin(gi.mem_total):'')+' · ':'')+'peak '+(tm==null?'–':tm+' °C')+' · mean SM '+(sm==null?'–':sig(sm)+' MHz')+(gi&&gi.max_sm_mhz?' of '+gi.max_sm_mhz:''),st,['perturbed','our GPU, but power and cooling are shared: neighbours\' heat lowers clocks and utilization']))}
  {let cs=null;for(const g of D.dims.group){if(off.group.has(g))continue;const m=stat('cpu|'+g,a,b,mean);if(m!=null)cs=(cs||0)+m}const hc=(D.hardware&&D.hardware.cpu)||{};
   if(cs!=null)el.append(tile('CPU used (mean)',sig(cs)+' cores',hc.job_cores?'of '+hc.job_cores+' allocated to the job'+(hc.node_cores?' · the node has '+hc.node_cores:''):'selected groups'))}
- const cm=stat('cgmem|current',a,b,max),cx=stat('cgmem|max',a,b,max);if(cm!=null){const fr=cx?cm/cx:null;
-  el.append(tile('Job memory peak',bin(cm),cx?'of '+bin(cx)+' cgroup limit':'',fr==null?null:fr>.9?['serious',sig(fr*100)+'% of limit']:['good',sig(fr*100)+'% of limit']))}
+ const cm=stat('cgmem|current',a,b,max),cx=stat('cgmem|max',a,b,max),an=stat('cgmem|anon',a,b,max),fc=stat('cgmem|file',a,b,max);
+ if(cm!=null){const base=an!=null?an:cm,fr=cx?base/cx:null,lbl=an!=null?'Job memory peak (anon)':'Job memory peak';
+  const d=(an!=null?'processes '+bin(an)+(fc!=null?' · file cache '+bin(fc):'')+' · cgroup total '+bin(cm):'')+(cx?' · limit '+bin(cx):'');
+  const st=fr==null?null:fr>.9?['serious',sig(fr*100)+'% of limit held by processes']:fr>.7?['warning',sig(fr*100)+'% of limit held by processes']:['good',sig(fr*100)+'% of limit held by processes'+(cm&&cx&&cm/cx>.95?'; the rest was page cache, reclaimed at the limit':'')];
+  el.append(tile(lbl,bin(base),d,st))}
  let dw=0,dr=0;for(const g of D.dims.group){if(off.group.has(g))continue;dw+=integ('diskw|'+g,a,b)||0;dr+=integ('diskr|'+g,a,b)||0}
- el.append(tile('Storage I/O',bin(dr+dw),bin(dr)+' read · '+bin(dw)+' written (selected groups)'));
- const lo=integ('netrx|lo',a,b);if(lo!=null)el.append(tile('Loopback traffic',bin(lo),'node-wide lo, includes the job IPC'));
+ el.append(tile('Storage I/O',bin(dr+dw),bin(dr)+' read · '+bin(dw)+' written (selected groups)',null,['perturbed','our bytes; the storage path is shared, so timing depends on other jobs\' I/O']));
+ const lo=integ('netrx|lo',a,b),ns=D.hardware&&D.hardware.netns;if(lo!=null)el.append(tile(ns?'Loopback traffic (this job)':'Loopback traffic (node-wide)',bin(lo),ns?'the job IPC: runner, memory server, env server, vLLM, sampler scrapes (private network namespace)':'lo of the whole node: the job IPC plus other jobs on a shared node; see Network',ns?null:['mixed','node-wide lo: other jobs\' loopback traffic is added']));
  const ps=stat('psi|memory some',a,b,mean);if(ps!=null)el.append(tile('Memory pressure (PSI some)',sig(ps)+'%','mean share of time the job stalled on memory'))}
 let sortCol=2,sortDir=-1;
 function table(){const[a,b]=R,q=document.getElementById('opq').value.trim().toLowerCase();const agg=new Map();
@@ -669,7 +736,7 @@ function table(){const[a,b]=R,q=document.getElementById('opq').value.trim().toLo
   h('td',{},r[0]),h('td',{},h('span',{style:'display:inline-flex;gap:5px;align-items:center'},h('span',{class:'dot',style:'background:'+color('group',r[1])}),r[1])),
   h('td',{},r[2]),h('td',{},fmtDur(r[3])),h('td',{},fmtDur(r[4])),h('td',{},fmtDur(r[5])),h('td',{},fmtDur(r[6])),h('td',{},fmtDur(r[7])),h('td',{},r[8]||''));
   tr.onclick=()=>{hlOp=hlOp===r[0]?null:r[0];TL.draw();table()};tb.append(tr)}
- document.getElementById('tabinfo').textContent=rows.length+' operations'+(rows.length>400?' (first 400 shown)':'')}
+ document.getElementById('tabinfo').textContent=rows.length+' operations'+(rows.length>400?' (first 400 shown)':'')+(sharedOn()?' · durations on a shared node: other jobs can lengthen them (GPU clocks, cache, storage); counts are exact':'')}
 // ---------------------------------------------------------------- filters
 function chipRow(label,dim,items,colorOf){const g=h('div',{class:'fgroup'},h('span',{class:'lbl'},label));
  for(const it of items){const c=h('button',{class:'chip'+(off[dim].has(it)?' off':'')},colorOf?h('span',{class:'dot',style:'background:'+colorOf(it)}):null,it);
@@ -695,7 +762,9 @@ async function load(){const b64=document.getElementById('data').textContent.trim
 load().then(d=>{D=d;T=D.t;N=T.length;FULL=[T[0],T[N-1]];R=FULL.slice();
  document.getElementById('loading').remove();document.getElementById('app').style.display='';
  document.getElementById('sub').textContent=D.run+(D.host?'  ·  '+D.host:'')+'  ·  '+N+' samples every '+D.period+' s'+(D.gaps.length?'  ·  '+D.gaps.length+' sampler gaps':'')+(D.hw&&D.hw.reason?'  ·  HW counters off: '+D.hw.reason:'');
- {const hw=document.getElementById('hw');if(D.hardware_text){hw.append(h('b',{},'Hardware: '),D.hardware_text)}}
+ {const hw=document.getElementById('hw');if(D.hardware_text){hw.append(h('b',{},'Hardware: '),D.hardware_text)}
+  const sh=document.getElementById('shared');if(D.shared_node===false)sh.append(h('b',{},'Node to itself: '),'the job had every core of the node, so no other job ran beside it');
+  else{sh.append(h('b',{},D.shared_node==null?'Node sharing unknown: ':'Shared node: '),(D.shared_node==null?'':'other jobs could run on the node. '),'Marks on the charts: ',badge('mixed','node-wide counter: other jobs\' activity is added to ours'),' ',badge('perturbed','our counter, shared hardware: other jobs can shift the value (cache, power and cooling, PCIe, storage paths)'),'. Unmarked charts are decided by this job alone (its own cores, memory and GPU objects).')}}
  buildFilters();TL.build();
  const io=new IntersectionObserver(es=>{for(const e of es){if(e.isIntersecting){visible.add(e.target);const c=e.target._chart;if(c&&c.dirty)c.draw()}else visible.delete(e.target)}},{rootMargin:'300px'});
  const host=document.getElementById('sections');let sec=null,grid=null;

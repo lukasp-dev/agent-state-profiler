@@ -98,7 +98,23 @@ exits):
   allocation stalls, compaction, THP.
 - `cgroup`: the job's memory cgroup: `current`, `max`, `peak`, `memory.stat` subset,
   `memory.events`, PSI totals if present.
-- `net`: `/proc/net/dev` per interface (`lo` is the job's IPC).
+- Shared-node marks: when the job had fewer cores than the node (so other jobs could run beside
+  it), the resource view tags each chart that they can reach: *node-wide: others included* for
+  counters that sum the whole node (`/proc/net/dev`, `/proc/meminfo`, `/proc/vmstat`), *shared
+  hardware* for our own counters whose hardware is shared (L3 and memory controllers per chip,
+  PCIe, the chassis' power and cooling, the storage paths): IPC, LLC and dTLB misses, GPU clocks,
+  power, temperature, utilization and token rates, storage I/O, major faults, reclaim, sampler
+  cost; and the actions table notes that durations can be lengthened. Unmarked charts are decided
+  by the job alone: CPU time on its cpuset cores, involuntary switches, RSS, cgroup memory, GPU
+  memory, KV cache, request and action counts. Exclusive runs (`ASP_EXCLUSIVE=1`) carry no marks.
+- `cgroup.stat` anon / file / kernel: the Job memory tile shows what the processes hold (anon)
+  against the limit, apart from the page cache (file), which is reclaimable; `memory.current`
+  reaching the limit while staging the models only means the cache was trimmed.
+- `net`: `/proc/net/dev` per interface. Runs from 2026-12-22 live in a private network namespace
+  (`lib.sh enter_netns`; `placement.txt` says so), so `lo` is the job's IPC alone: HTTP between
+  runner, memory server, env server and vLLM, plus the sampler's two ~50 KB `/metrics` scrapes per
+  second. Earlier runs read the node's `lo`, which on a shared node also carried other jobs (1 MB/s
+  before this job had a server up, 2026-12-21); there is no per-process view of it.
 - `gpu`: NVML per device: utilisation, memory, PCIe rx / tx, power, SM clock, memory per process.
 - `vllm`: running / waiting requests, KV-cache use, token and timing counters of both servers.
 
