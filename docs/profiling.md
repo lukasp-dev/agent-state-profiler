@@ -98,6 +98,21 @@ exits):
   allocation stalls, compaction, THP.
 - `cgroup`: the job's memory cgroup: `current`, `max`, `peak`, `memory.stat` subset,
   `memory.events`, PSI totals if present.
+- One chip (`ASP_ONE_CHIP=1` on submit_slurm.sh): 4 GPUs + 32 cores with `--gres-flags=enforce-binding`,
+  half an H200 node. lib.sh `require_one_chip` (scripts/one_chip.py) checks at start-up that the
+  GPUs and all 32 cores of one chip are the job's; otherwise it requeues the job (eligible again
+  after `ASP_ONE_CHIP_RETRY_MIN`, up to `ASP_ONE_CHIP_MAX_RETRIES`). placement.txt records
+  `one chip: yes chip N`. The chip's L3, memory controllers and PCIe are then the job's alone;
+  power, cooling, NVMe and Lustre stay shared, so the shared-node marks below still apply.
+- Who was working (resource view tiles, timeline lanes; analysis/memory_split.py for the run
+  list): the episodes' wall time split into the agent's own LLM calls, the memory system (the
+  runner's memory.* calls, with what the memory service did meanwhile: its LLM calls, embedding
+  calls, store writes, its Python) and the environment. The backend name comes from the memory
+  service's root operations memory.update.<backend> / memory.retrieval.<backend>, so mem0, letta,
+  hipporag and the store/vector baselines get the same numbers; the site's Summary tab lists every
+  run of the workload side by side. GPU and vLLM charts carry LLM-caller bands (blue agent,
+  orange memory system; overlay toggle). In the 2026-12-22 shopping run mem0's LLM calls took
+  53% of the episode time, the agent's own 46%.
 - Shared-node marks: when the job had fewer cores than the node (so other jobs could run beside
   it), the resource view tags each chart that they can reach: *node-wide: others included* for
   counters that sum the whole node (`/proc/net/dev`, `/proc/meminfo`, `/proc/vmstat`), *shared

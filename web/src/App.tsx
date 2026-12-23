@@ -11,7 +11,7 @@ import Mem0View from './components/Mem0View'
 export const VIEWS = [
   ['summary', 'Summary'],
   ['turns', 'Turns'],
-  ['mem0', 'Mem0'],
+  ['mem0', 'Memory ops'],
   ['graph', 'State graph'],
   ['resources', 'Resources'],
   ['report', 'Report'],
@@ -95,7 +95,7 @@ export default function App() {
         )}
       </header>
       <main>
-        {shown === 'summary' && <Summary run={run} />}
+        {shown === 'summary' && <Summary run={run} runs={runs} />}
         {(shown === 'graph' || shown === 'resources') && (
           <HtmlView key={run.handle + shown} site={site} path={run.files[shown]} title={shown} />
         )}

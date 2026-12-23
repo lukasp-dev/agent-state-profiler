@@ -34,6 +34,9 @@ You also need:
 - For shopping: Java 17 (`JAVA_HOME`) and the product DB from
   `python -m agent_state_profiler.workloads.shopping.prepare`, which needs
   `ASP_SHOPPING_INPUTS` and `ASP_SHOPPING_DATA`.
+  Then `python -m agent_state_profiler.workloads.shopping.slim_catalog $ASP_SHOPPING_DATA`
+  once: it writes `items_names.json`, the ASIN-to-name subset the runner reads instead of
+  parsing the full 5.5 GB catalog every run (saves about 40 s and 11 GiB per run).
 
 ## Workloads
 

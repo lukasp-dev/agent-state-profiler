@@ -43,6 +43,7 @@ import subprocess
 import sys
 from pathlib import Path
 from agent_state_profiler.analysis.hardware import hardware
+from agent_state_profiler.analysis.memory_split import split as memory_split
 
 VIEWS = {'graph': 'state_graph_view.html', 'resources': 'resource_view.html'}
 NAME = re.compile(r'^(\d{8})-(\d{6})_(.+?)(?:_(\d+))?$')
@@ -145,6 +146,11 @@ def summary(d):
     rec['labeler'] = {k: lab.get(k) for k in ('segments_asked', 'segments_failed', 'label_delay_ms')} if lab else None
     hw = hardware(d)
     rec['hardware'] = hw if hw.get('text') else None
+    try:                    # analysis/memory_split.py: episode time by agent / memory system / env
+        rec['memory'] = memory_split(d)
+    except Exception as exc:   # a broken trace must not hide the run
+        print(f'{d.name}: memory split failed: {exc}', file=sys.stderr)
+        rec['memory'] = None
     gc = _json(d / 'gpu_check.json')
     rec['gpu_check'] = None if gc is None else dict(ok=gc.get('ok'), gpus=[
         dict(i=x['device'], clock=x['sm_clock_mhz'], max_clock=x['max_sm_clock_mhz'], temp=x['max_temp_c'],

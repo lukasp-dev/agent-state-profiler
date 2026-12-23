@@ -21,6 +21,15 @@ export MEMORYARENA_WEBSHOP_DATA_ROOT="$ASP_SHOPPING_DATA" \
     MEMORYARENA_WEBSHOP_SEARCH_ROOT="$ASP_SHOPPING_DATA/search_engine" \
     MEMORYARENA_WEBSHOP_PRODUCT_CATALOG_DIR="$ASP_SHOPPING_DATA/product_catalog" \
     MEMORYARENA_WEBSHOP_DOMAIN_DATA_PATH="$ASP_SHOPPING_DATA/domain_data.json"
+# The runner looks product names up by ASIN for the per-step result summary; without this
+# it parses the whole 5.5 GB items_shuffle.json once per run (about 40 s and 11 GiB held
+# until the end). workloads.shopping.slim_catalog writes the asin+name subset it needs.
+if [[ -f "$ASP_SHOPPING_DATA/items_names.json" ]]; then
+    export COMBO_WEBSHOP_PRODUCT_DATA="$ASP_SHOPPING_DATA/items_names.json"
+else
+    echo "note: $ASP_SHOPPING_DATA/items_names.json missing; the runner will parse the full catalog" \
+         "(python -m agent_state_profiler.workloads.shopping.slim_catalog $ASP_SHOPPING_DATA)" >&2
+fi
 # MemoryArena's run_shopping.py also hard-codes items_shuffle.json and search_engine/ under
 # its own data/shopping (overriding the variables above), so link the data there.
 # data/ is git-ignored in MemoryArena; setup.sh's checkout check is unaffected.

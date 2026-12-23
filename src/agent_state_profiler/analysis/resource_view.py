@@ -11,7 +11,8 @@ Output: <run dir>/resource_view.html.
 
 The page: a filter row (time range / episode, sections, process groups, GPUs, network
 interfaces, vLLM servers, overlays), stat tiles for the selected range, an event timeline
-(episodes, LLM calls, root actions per process group, GPU throttling), then time-series
+(episodes, LLM calls, memory system ops and their internals, root actions per process group,
+GPU throttling), then time-series
 charts per section (CPU, memory, storage, network, GPU, vLLM, sampler) with a synced
 crosshair, and a table of actions in the range. Drag on any chart or the timeline to zoom,
 double-click to reset, click a legend entry to hide that series, click a timeline bar to
@@ -30,6 +31,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 from agent_state_profiler.analysis.hardware import gib, gpu_summary, hardware
+from agent_state_profiler.analysis.memory_split import backend_of
 from agent_state_profiler.opnames import canon
 
 GROUP_ORDER = ['llm', 'embed', 'memory', 'runner', 'env', 'webshop', 'classifier', 'java']
@@ -286,6 +288,7 @@ def build(run):
     return dict(run=run.name, host=host, wall0_ns=samples[0]['time_ns'], period=meta.get('period_s', 1.0),
                 t=T, dims=dims, panels=panels, series=series, actions=actions, episodes=episodes,
                 gaps=gaps, hw=meta.get('hw'), cgroup=meta.get('cgroup'), n_samples=n,
+                memory_backend=backend_of(a[2] for a in actions if a[3] == 'memory'),
                 hardware=hw, hardware_text=hw.get('text') or '', shared_node=shared_node(hw))
 
 
@@ -395,7 +398,7 @@ def _annotate(panels, hw):
 
 
 def _trace(run, t0, pid_group):
-    starts, actions, eps, ep_open = {}, [], [], {}
+    starts, actions, eps, ep_open, children = {}, [], [], {}, set()
     for path in _trace_files(run):
         with open(path) as f:
             for line in f:
@@ -409,6 +412,8 @@ def _trace(run, t0, pid_group):
                 t = round((m - t0) / 1e9, 4)
                 if k == 'action_start':
                     starts[e['action_id']] = (t, e)
+                    if e.get('parent_action_id'):
+                        children.add(e['parent_action_id'])
                 elif k in ('action_end', 'action_error'):
                     st = starts.pop(e.get('action_id'), None)
                     if not st:
@@ -427,17 +432,23 @@ def _trace(run, t0, pid_group):
                                      ('in_flight_at_start', 'in_flight')):
                             if a in v:
                                 info[b] = _r(v[a])
+                    if op.startswith('LLM.'):          # what the call was for: how its first message begins
+                        msgs = (s.get('kwargs') or {}).get('messages') or []
+                        if msgs and isinstance(msgs[0], dict) and isinstance(msgs[0].get('content'), str):
+                            info['prompt'] = ' '.join(msgs[0]['content'].split())[:72]
                     if k == 'action_error':
                         info['error'] = True
                     actions.append([ts, t, op, pid_group.get(pid, 'other'), pid,
                                     1 if s.get('parent_action_id') is None else 0,
-                                    1 if op.startswith('LLM.') else 0, info or None])
+                                    1 if op.startswith('LLM.') else 0, info or None, e.get('action_id')])
                 elif k == 'episode_start':
                     ep_open[(e.get('session_id'), e.get('step'))] = t
                 elif k == 'episode_end':
                     key = (e.get('session_id'), e.get('step'))
                     if key in ep_open:
                         eps.append([ep_open.pop(key), t, key[0] or '', key[1]])
+    for a in actions:            # [8] leaf: nothing nested inside (the memory lanes count leaves)
+        a[8] = 0 if a[8] in children else 1
     sessions = {e[2] for e in eps}
     eps.sort()
     episodes = [[s, e, (f'{sess} · ' if len(sessions) > 1 else '') + f'episode {step}'] for s, e, sess, step in eps]
@@ -489,6 +500,7 @@ header .sub{color:var(--text-secondary)}
 .chip{display:inline-flex;gap:6px;align-items:center;background:var(--surface-2);border:1px solid var(--border);border-radius:999px;
  padding:2px 9px;cursor:pointer;user-select:none;color:var(--text-primary);font:inherit;font-size:12px}
 .chip:hover{background:#2c2c2c}
+.chip.on{border-color:#e76624;color:#e76624}
 .chip.off{opacity:.38}
 .dot{width:8px;height:8px;border-radius:50%;flex:none}
 select,button,input[type=search]{background:var(--surface-2);color:var(--text-primary);border:1px solid var(--border);border-radius:6px;
@@ -543,9 +555,15 @@ tbody tr:hover td{background:#242424}
 <div class="hwline" id="shared"></div>
 <div class="filters" id="filters"></div>
 <div class="tiles" id="tiles"></div>
-<div class="card"><div class="head"><span class="title">Timeline</span><span class="unit">episodes, LLM calls, root actions per process group, GPU throttling</span>
+<div class="card"><div class="head"><span class="title">Timeline</span><span class="unit">episodes · who was working · agent turns · memory system calls and what it did inside · environment · GPU throttling</span>
 <span class="note">click a bar to zoom to it · drag to zoom · double-click to reset</span></div>
+<div class="note" id="mlegend" style="font-size:12px;color:var(--text-secondary);margin:-4px 0 6px"></div>
 <div class="wrap" id="tlwrap"><canvas id="tl"></canvas><canvas id="tlov" class="ov"></canvas></div></div>
+<h2>What happened, in order</h2>
+<div class="card"><div style="display:flex;gap:10px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+<input type="search" id="whoq" placeholder="filter who or what"><label class="rangetxt"><input type="checkbox" id="whomin" checked> hide pieces under 1 s</label>
+<span class="rangetxt" id="whoinfo"></span><span class="rangetxt" style="margin-left:auto">one row per piece of time with exactly one worker · click a row to zoom to it</span></div>
+<div class="tablewrap"><table id="whotab"><thead><tr><th>start</th><th>clock</th><th>duration</th><th>who</th><th>what</th><th>episode · turn</th><th>tokens in → out</th></tr></thead><tbody></tbody></table></div></div>
 <div id="sections"></div>
 <h2>Actions in range</h2>
 <div class="card"><div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
@@ -563,7 +581,49 @@ const css=n=>getComputedStyle(document.querySelector('.viz-root')).getPropertyVa
 const GREY=['#8a8a8a','#6b6b6b','#bdbdbd','#575757'];
 let D,T,N,R=[0,0],FULL=[0,0],hoverT=null,sel=null,hlOp=null;
 const off={group:new Set(),gpu:new Set(),iface:new Set(),server:new Set(),sec:new Set()};
-const ovl={episodes:true,throttle:true,throttleAll:false};
+const ovl={episodes:true,throttle:true,throttleAll:false,caller:true};
+// who was working: the agent's own LLM calls vs the memory system (any backend: the memory service
+// process is group 'memory'; its roots are memory.update.<backend> / memory.retrieval.<backend>)
+const MK={agent:'#338ced',upd:'#e76624',ret:'#00a888',init:'#6b6b6b',mllm:'#e76624',embed:'#9887ef',store:'#d28e05',mpy:'#f3b58a',env:'#e24d8b',glue:'#8a8a8a',out:'#5a5a5a',idle:'#353535'};
+// WHO: the run's time cut into pieces, each with exactly one worker: the innermost thing on the
+// runner's critical path at that moment (memory-service leaf > memory service python > agent LLM
+// call > environment > runner between calls > runner outside episodes > idle). No gaps, no overlap,
+// so any instant has one answer and the pieces of a range add up to the range.
+let WHO=[],MSHADE={},MSHADES=['#e76624','#9a2f0c','#f2a65a','#5c1a06'];   // memory LLM calls by how their prompt begins
+function mshade(a){const inf=a[7]||{};const k=(inf.prompt||'').slice(0,40);if(!(k in MSHADE))MSHADE[k]=MSHADES[Math.min(Object.keys(MSHADE).length,MSHADES.length-1)];return MSHADE[k]}
+function mlabel(a){const inf=a[7]||{};return (D.memory_backend||'memory system')+' LLM call'+(inf.prompt?': “'+inf.prompt.slice(0,40)+'…”':'')}
+function whoBuild(){const be=D.memory_backend||'memory system',P=[];
+ for(const a of D.actions){const k=mkind(a);if(!k)continue;let p,lab,col;
+  if(k==='mllm'){p=5;lab=mlabel(a);col=mshade(a)}else if(k==='embed'){p=5;lab=be+' embedding call';col=MK.embed}else if(k==='store'){p=5;lab=be+' store write';col=MK.store}
+  else if(k==='mother'){p=5;lab=be+' (python)';col=MK.mpy}else if(k==='rmem'){p=4;lab=be+' (python)';col=MK.mpy}else if(k==='agent'){p=3;lab='agent LLM call';col=MK.agent}
+  else if(k==='env'){p=2;lab='environment';col=MK.env}else continue;P.push([a[0],a[1],p,lab,col,a])}
+ for(const e of D.episodes)P.push([e[0],e[1],1,'runner between calls',MK.glue,null]);
+ for(const a of D.actions)if(a[3]==='runner'&&a[5]&&!D.episodes.some(e=>a[0]>=e[0]&&a[1]<=e[1]))P.push([a[0],a[1],.5,'runner: '+a[2],MK.out,a]);
+ const ev=[];P.forEach((x,i)=>{ev.push([x[0],1,i]);ev.push([x[1],-1,i])});ev.sort((u,v)=>u[0]-v[0]||u[1]-v[1]);
+ const act=new Set(),segs=[];let cur=null,t0=FULL[0];
+ const top=()=>{let b=null;for(const i of act){const x=P[i];if(!b||x[2]>b[2]||(x[2]===b[2]&&x[0]>b[0]))b=x}return b};
+ const idle={label:'idle (outside episodes)',col:MK.idle,p:-1,a:null};
+ for(const[t,d,i]of ev){if(d>0)act.add(i);else act.delete(i);const b=top();const nx=b?{label:b[3],col:b[4],p:b[2],a:b[5]}:idle;
+  if(cur&&nx.label===cur.label&&nx.a===cur.a)continue;if(cur&&t>t0)segs.push(Object.assign({s:t0,e:t},cur));cur=nx;t0=t}
+ if(cur&&FULL[1]>t0)segs.push(Object.assign({s:t0,e:FULL[1]},cur));WHO=segs;
+ AG=[];const cnt={};for(const a of D.actions){if(mkind(a)!=='agent')continue;const ei=D.episodes.findIndex(e=>a[0]>=e[0]&&a[0]<e[1]);cnt[ei]=(cnt[ei]||0)+1;AG.push([a[0],ei,cnt[ei]])}}
+let AG=[];
+function whoWhere(t){const ei=D.episodes.findIndex(e=>t>=e[0]&&t<e[1]);if(ei<0)return D.episodes.length&&t<D.episodes[0][0]?'before episode 1':D.episodes.length&&t>=D.episodes[D.episodes.length-1][1]?'after the last episode':'between episodes';
+ let turn=null,at=false;for(const[s,e,n]of AG){if(e!==ei||s>t)break;turn=n;at=true}if(!at)return D.episodes[ei][2];return D.episodes[ei][2]+' · turn '+turn}
+function whoTable(){const[a,b]=R,q=document.getElementById('whoq').value.trim().toLowerCase(),min=document.getElementById('whomin').checked?1:0;const tb=document.querySelector('#whotab tbody');tb.replaceChildren();let n=0,shown=0;
+ for(const sg of WHO){if(sg.e<a||sg.s>b)continue;const d=sg.e-sg.s;if(d<min)continue;const inf=(sg.a&&sg.a[7])||{};const what=sg.a?sg.a[2]+(inf.prompt?' · “'+inf.prompt+'…”':''):sg.label;
+  if(q&&!(sg.label.toLowerCase().includes(q)||what.toLowerCase().includes(q)))continue;n++;if(shown>=600)continue;shown++;
+  const tr=h('tr',{},h('td',{},fmtT(sg.s)),h('td',{},wall(sg.s)),h('td',{},fmtDur(d)),h('td',{},h('span',{style:'display:inline-flex;gap:5px;align-items:center'},h('span',{class:'dot',style:'background:'+sg.col}),sg.label)),
+   h('td',{},what),h('td',{},whoWhere(sg.s)),h('td',{},inf.prompt_tok!=null||inf.gen_tok!=null?si(inf.prompt_tok||0)+' → '+si(inf.gen_tok||0):''));
+  tr.onclick=()=>{const pad=Math.max(2,d*.15);setRange([Math.max(FULL[0],sg.s-pad),Math.min(FULL[1],sg.e+pad)]);rangeSel.value='custom'};tb.append(tr)}
+ document.getElementById('whoinfo').textContent=n+' pieces in range'+(n>shown?' (first '+shown+' shown)':'')}
+function whoAt(t){let lo=0,hi=WHO.length;while(lo<hi){const m=(lo+hi)>>1;if(WHO[m].e<=t)lo=m+1;else hi=m}return WHO[lo]&&WHO[lo].s<=t?WHO[lo]:null}
+const STORE_RE=/sqlite|qdrant|vector|store|faiss|chroma|index|graph|neo4j|\bdb\b|history|upsert|insert/i;
+function mkind(a){const op=a[2],g=a[3];
+ if(g==='memory'){if(op.startsWith('memory.'))return op.includes('.update.')?'upd':op.includes('.retrieval.')?'ret':'init';
+  if(!a[8])return null;if(/embed/i.test(op))return'embed';if(op.startsWith('LLM.'))return'mllm';if(STORE_RE.test(op))return'store';return'mother'}
+ if(g==='runner'){if(op.startsWith('memory.'))return'rmem';if(/^(environment|env)\./.test(op))return'env';if(op.startsWith('LLM.')&&!/embed/i.test(op))return'agent'}
+ return null}
 const charts=[];const visible=new Set();
 function h(tag,attrs,...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs||{})){if(k==='class')e.className=v;else if(k==='style')e.style.cssText=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else e.setAttribute(k,v)}
  for(const c of kids){if(c==null)continue;e.append(c.nodeType?c:document.createTextNode(String(c)))}return e}
@@ -616,6 +676,8 @@ class Chart{
   // bands: throttling on GPU charts (or all when the overlay is on), episodes
   if(ovl.throttle&&(p.sec==='GPU'||ovl.throttleAll)){const gpus=p.dim==='gpu'?keys:D.dims.gpu.filter(g=>!off.gpu.has(g));for(const g of gpus){const a=D.series['_thr|'+g];if(!a)continue;
    c.fillStyle='rgba(220,60,61,.13)';let s=null;for(let i=i0;i<=i1+1;i++){const on=i<=i1&&a[i];if(on&&s==null)s=i;else if(!on&&s!=null){const xa=this.x(T[Math.max(0,s-1)]),xb=this.x(T[i-1]);c.fillRect(Math.max(M.l,xa),M.t,Math.max(1,Math.min(w-M.r,xb)-Math.max(M.l,xa)),hh-M.t-M.b);s=null}}}}
+  if(ovl.caller&&(p.sec==='GPU'||p.sec==='vLLM')){for(const a of D.actions){if(!a[6]||a[1]<R[0]||a[0]>R[1]||off.group.has(a[3]))continue;const k=mkind(a);if(k!=='agent'&&k!=='mllm')continue;
+   c.fillStyle=k==='agent'?'rgba(51,140,237,.11)':'rgba(231,102,36,.17)';const xa=Math.max(M.l,this.x(a[0])),xb=Math.min(w-M.r,this.x(a[1]));c.fillRect(xa,M.t,Math.max(1,xb-xa),hh-M.t-M.b)}}
   c.strokeStyle=css('--grid');c.lineWidth=1;c.fillStyle=css('--text-secondary');c.font='11px system-ui,sans-serif';c.textAlign='right';c.textBaseline='middle';
   for(let v=lo;v<=hi+st*1e-6;v+=st){const y=Math.round(Y(v))+.5;c.beginPath();c.moveTo(M.l,y);c.lineTo(w-M.r,y);c.stroke();c.fillText(fmt(v,p.unit),M.l-6,y)}
   c.textAlign='center';c.textBaseline='top';const ts=timeStep(R[1]-R[0],w-M.l-M.r);for(let t=Math.ceil(R[0]/ts)*ts;t<=R[1];t+=ts){const x=this.x(t);c.fillText(fmtT(+t.toFixed(1)),x,hh-M.b+4)}
@@ -654,22 +716,38 @@ function showTip(e,title,rows){const t=tipEl();t.replaceChildren(h('div',{class:
 function hideTip(){tipEl().style.display='none'}
 function chartHover(ch,e,t){if(t<R[0]||t>R[1]){hideTip();return}const i=nearest(t);const ex=[];
  for(const g of D.dims.gpu){const a=D.series['_thr|'+g];if(a&&a[i])ex.push([css('--critical'),'thermal / HW throttle',g])}
+ {const sg=whoAt(T[i]);if(sg){const inf=(sg.a&&sg.a[7])||{};if(inf.prompt)ex.unshift([null,'“'+inf.prompt+'…”',sg.a[2]]);ex.unshift([sg.col,sg.label+' · '+fmtDur(T[i]-sg.s)+' in, '+fmtDur(sg.e-sg.s)+' long · '+whoWhere(T[i]),'working now'])}}
  showTip(e,fmtT(T[i])+'  ·  '+wall(T[i]),ch.tip(i).concat(ex))}
 let ovPending=false;function drawOverlays(){if(ovPending)return;ovPending=true;requestAnimationFrame(()=>{ovPending=false;for(const c of charts)c.drawOv();TL.drawOv()})}
 // ---------------------------------------------------------------- timeline
 const TL={lanes:[],
- build(){const L=[];if(D.episodes.length)L.push({name:'episodes',kind:'ep'});L.push({name:'LLM calls',kind:'llm'});
-  const gs=[...new Set(D.actions.filter(a=>a[5]&&!a[6]).map(a=>a[3]))];const order=D.dims.group;gs.sort((a,b)=>(order.indexOf(a)+1||99)-(order.indexOf(b)+1||99));
+ build(){const L=[];if(D.episodes.length)L.push({name:'episodes',kind:'ep'});if(WHO.length)L.push({name:'who was working',kind:'who'});
+  const be=D.memory_backend||'memory system';const hasMem=D.actions.some(a=>a[3]==='memory');
+  if(AG.length)L.push({name:'agent turns',kind:'turn',g:'runner'});else L.push({name:'LLM calls',kind:'llm'});
+  if(hasMem){L.push({name:be+' calls',kind:'mop',g:'memory'});L.push({name:be+' inside',kind:'mint',g:'memory'})}
+  if(D.actions.some(a=>mkind(a)==='env'))L.push({name:'environment',kind:'env',g:'env'});
+  const covered=new Set(['runner','memory','env']);const gs=[...new Set(D.actions.filter(a=>a[5]&&!a[6]&&!covered.has(a[3])).map(a=>a[3]))];const order=D.dims.group;gs.sort((a,b)=>(order.indexOf(a)+1||99)-(order.indexOf(b)+1||99));
   for(const g of gs)L.push({name:g+' actions',kind:'grp',g});for(const g of D.dims.gpu)L.push({name:g+' throttle',kind:'thr',g});this.lanes=L;
+  const lg=document.getElementById('mlegend');lg.replaceChildren(h('b',{},'How to read it: '),'top to bottom, each lane answers one question. ',h('b',{},'who was working'),' cuts the whole run into pieces with exactly one worker: ',
+   ...[['agent','agent LLM call'],['env','environment step'],['glue','runner between calls'],['out','runner outside episodes']].flatMap(([k,l])=>[h('span',{class:'dot',style:'background:'+MK[k]+';margin-left:6px'}),' '+l]),
+   ...(hasMem?[', '+be+': '].concat(...[['embed','embedding'],['store','store write'],['mpy','python']].map(([k,l])=>[h('span',{class:'dot',style:'background:'+MK[k]+';margin-left:6px'}),' '+l])):[]),
+   h('br'),h('b',{},'agent turns'),' one bar per turn, numbered. ',...(hasMem?[h('b',{},be+' calls'),' one bar per memory write (',h('span',{class:'dot',style:'background:'+MK.upd}),' add k = k-th write of the episode) or read (',h('span',{class:'dot',style:'background:'+MK.ret}),' search). ',h('b',{},be+' inside'),' what it did meanwhile; its LLM calls are shaded by prompt: ']:[]));
+  if(hasMem){for(const a of D.actions)if(mkind(a)==='mllm')mshade(a);Object.entries(MSHADE).forEach(([k,c],i)=>lg.append(h('span',{class:'dot',style:'background:'+c+';margin-left:6px'}),' “'+(k||'no prompt')+'…”'))}
   document.getElementById('tlwrap').style.height=(L.length*20+26)+'px';this.cv=document.getElementById('tl');this.ovc=document.getElementById('tlov');attachPointer(this.ovc,this)},
- items(l){if(l.kind==='ep')return D.episodes.map(e=>({s:e[0],e:e[1],label:e[2]}));
-  if(l.kind==='llm')return D.actions.filter(a=>a[6]&&!off.group.has(a[3])).map(a=>({s:a[0],e:a[1],a}));
-  if(l.kind==='grp')return D.actions.filter(a=>a[5]&&!a[6]&&a[3]===l.g).map(a=>({s:a[0],e:a[1],a}));return[]},
+ items(l){if(l.g&&off.group.has(l.g))return[];if(l.kind==='ep')return D.episodes.map(e=>({s:e[0],e:e[1],label:e[2]}));
+  if(l.kind==='llm')return D.actions.filter(a=>a[6]&&!off.group.has(a[3])).map(a=>{const k=mkind(a);return{s:a[0],e:a[1],a,col:k==='agent'?MK.agent:k==='mllm'?MK.mllm:null}});   // same colours as the caller bands
+  if(l.kind==='grp')return D.actions.filter(a=>a[5]&&!a[6]&&a[3]===l.g).map(a=>({s:a[0],e:a[1],a}));
+  if(l.kind==='who')return WHO.filter(sg=>!off.group.has(sg.a?sg.a[3]:sg.label==='environment'?'env':/^runner|between/.test(sg.label)?'runner':'')).map(sg=>({s:sg.s,e:sg.e,col:sg.col,label:sg.label}));
+  if(l.kind==='turn'){const out=[];let i=0;for(const a of D.actions){if(mkind(a)!=='agent')continue;const g=AG[i++];out.push({s:a[0],e:a[1],a,col:MK.agent,text:g?String(g[2]):''})}return out}
+  if(l.kind==='env')return D.actions.filter(a=>mkind(a)==='env').map(a=>({s:a[0],e:a[1],a,col:MK.env}));
+  if(l.kind==='mop'){const out=[];let ep=-1,k=0;for(const a of D.actions){const m=mkind(a);if(m!=='upd'&&m!=='ret'&&m!=='init')continue;if(!a[5])continue;const ei=D.episodes.findIndex(e=>a[0]>=e[0]&&a[0]<e[1]);if(ei!==ep){ep=ei;k=0}
+    const text=m==='upd'?'add '+(++k):m==='ret'?'search':'init';out.push({s:a[0],e:a[1],a,col:MK[m],text})}return out}
+  if(l.kind==='mint')return D.actions.filter(a=>a[3]==='memory'&&!a[5]).map(a=>{const k=mkind(a);return k&&MK[k]&&k!=='upd'&&k!=='ret'&&k!=='init'?{s:a[0],e:a[1],a,col:k==='mllm'?mshade(a):MK[k]}:null}).filter(Boolean);return[]},
  x(t){return M.l+60+(t-R[0])/(R[1]-R[0])*(this.w-M.l-60-M.r)},tAt(px){return R[0]+(px-M.l-60)/(this.w-M.l-60-M.r)*(R[1]-R[0])},
  laneY(i){return 4+i*20},
  draw(){const[c,w,hh]=setupCanvas(this.cv);this.w=w;c.clearRect(0,0,w,hh);c.font='11px system-ui,sans-serif';c.textBaseline='middle';
   const x0=M.l+60,x1=w-M.r;this.cache=[];
-  this.lanes.forEach((l,li)=>{const y=this.laneY(li);c.fillStyle=css('--text-secondary');c.textAlign='right';c.fillText(l.name,x0-8,y+8);
+  this.lanes.forEach((l,li)=>{const y=this.laneY(li);c.fillStyle=css('--text-secondary');c.globalAlpha=l.g&&off.group.has(l.g)?.35:1;c.textAlign='right';c.fillText(l.name,x0-8,y+8);c.globalAlpha=1;
    c.fillStyle='#202020';c.fillRect(x0,y,x1-x0,16);const items=[];
    if(l.kind==='thr'){const a=D.series['_thr|'+l.g],pw=D.series['_pwr|'+l.g];for(const[arr,col,lab]of[[pw,'rgba(251,179,21,.55)','power cap (sw_power)'],[a,css('--critical'),'thermal / HW throttle']]){if(!arr)continue;let s=null;
      for(let i=0;i<=N;i++){const on=i<N&&arr[i];if(on&&s==null)s=i;else if(!on&&s!=null){items.push({s:T[Math.max(0,s-1)],e:T[i-1],label:lab,col});s=null}}}}
@@ -677,17 +755,18 @@ const TL={lanes:[],
    for(const it of items){if(it.e<R[0]||it.s>R[1])continue;const xa=Math.max(x0,this.x(it.s)),xb=Math.min(x1,this.x(it.e));let col=it.col;
     if(!col)col=l.kind==='ep'?'#5c5c5c':color('group',it.a[3]);c.globalAlpha=hlOp&&it.a&&it.a[2]!==hlOp?.18:(l.kind==='ep'?1:.85);c.fillStyle=col;c.fillRect(xa,y+1,Math.max(1.5,xb-xa),14);
     if(it.a&&it.a[7]&&it.a[7].error){c.fillStyle=css('--critical');c.fillRect(xa,y+12,Math.max(1.5,xb-xa),3)}
-    c.globalAlpha=1;if(l.kind==='ep'&&xb-xa>60){c.fillStyle='#efefef';c.textAlign='left';c.fillText(it.label,xa+5,y+8)}it.li=li;items._x=1;this.cache.push(it)}});
+    c.globalAlpha=1;if(l.kind==='ep'&&xb-xa>60){c.fillStyle='#efefef';c.textAlign='left';c.fillText(it.label,xa+5,y+8)}
+    else if(it.text&&xb-xa>(it.text.length>2?34:14)){c.fillStyle='#fff';c.textAlign='center';c.fillText(it.text,(xa+xb)/2,y+8)}it.li=li;items._x=1;this.cache.push(it)}});
   c.fillStyle=css('--text-secondary');c.textAlign='center';c.textBaseline='top';const ts=timeStep(R[1]-R[0],x1-x0);const yb=this.laneY(this.lanes.length)+2;
   for(let t=Math.ceil(R[0]/ts)*ts;t<=R[1];t+=ts)c.fillText(fmtT(+t.toFixed(1)),this.x(t),yb);this.drawOv()},
  hit(px,py){const li=Math.floor((py-4)/20);const t=this.tAt(px),tol=3*(R[1]-R[0])/(this.w-M.l-60-M.r);let best=null;
   for(const it of this.cache||[])if(it.li===li&&it.s-tol<=t&&it.e+tol>=t){if(!best||(it.e-it.s)<(best.e-best.s))best=it}return best},
  hover(e,px,py,t){const it=this.hit(px,py);if(!it){hideTip();return}const rows=[];
-  if(it.a){const a=it.a;rows.push([color('group',a[3]),fmtDur(a[1]-a[0]),a[2]],[null,a[3],'group · pid '+a[4]]);
+  if(it.a){const a=it.a;rows.push([it.col||color('group',a[3]),fmtDur(a[1]-a[0]),(it.text?it.text+' · ':'')+a[2]],[null,whoWhere(it.s),a[3]+' · pid '+a[4]]);const pr=(a[7]||{}).prompt;if(pr)rows.push([null,'“'+pr+'…”','prompt begins']);
    const inf=a[7]||{};for(const[k,lab,f]of[['prompt_tok','prompt tokens',si],['gen_tok','generated tokens',si],['prefix_hit_tok','prefix-cache hit tokens',si],
     ['queue_s','vLLM queue',fmtDur],['prefill_s','prefill',fmtDur],['decode_s','decode',fmtDur],['in_flight','other requests in flight at start',String]])if(inf[k]!=null)rows.push([null,f(inf[k]),lab]);
    if(inf.error)rows.push([css('--critical'),'error','action_error'])}
-  else rows.push([it.col||null,fmtDur(it.e-it.s),it.label]);
+  else{rows.push([it.col||null,fmtDur(it.e-it.s),it.label]);if(WHO.length&&it.label&&!/throttle|power cap/.test(it.label)){const sg=whoAt(it.s+1e-6);if(sg&&sg.a){const inf=sg.a[7]||{};rows.push([null,sg.a[2]+(inf.prompt?' · “'+inf.prompt+'…”':''),whoWhere(it.s)]);if(inf.gen_tok!=null)rows.push([null,si(inf.prompt_tok||0)+' → '+si(inf.gen_tok||0),'tokens in → out'])}else rows.push([null,whoWhere(it.s),''])}}
   showTip(e,fmtT(it.s)+' → '+fmtT(it.e)+'  ·  '+wall(it.s),rows)},
  click(px,py){const it=this.hit(px,py);if(!it)return;const pad=Math.max(2,(it.e-it.s)*.15);setRange([Math.max(FULL[0],it.s-pad),Math.min(FULL[1],it.e+pad)]);rangeSel.value='custom'},
  drawOv(){const[c,w,hh]=setupCanvas(this.ovc);c.clearRect(0,0,w,hh);const yb=this.laneY(this.lanes.length);
@@ -696,7 +775,7 @@ const TL={lanes:[],
 // ---------------------------------------------------------------- range, tiles, table
 let rangeSel;
 function setRange(r){R=r;document.getElementById('rtxt').textContent=fmtT(R[0])+' – '+fmtT(R[1])+'  ('+fmtDur(R[1]-R[0])+')';redrawAll()}
-function redrawAll(){for(const c of charts){c.dirty=true;c.draw()}TL.draw();tiles();table()}
+function redrawAll(){for(const c of charts){c.dirty=true;c.draw()}TL.draw();tiles();table();whoTable()}
 function integ(key,a,b){const s=D.series[key];if(!s)return null;let tot=0,any=false;const i0=lb(T,a),i1=lb(T,b);
  for(let i=Math.max(1,i0);i<Math.min(N,i1+1);i++){const v=s[i];if(v==null)continue;const lo=Math.max(a,T[i-1]),hi=Math.min(b,T[i]);if(hi>lo){tot+=v*(hi-lo);any=true}}return any?tot:null}
 function stat(key,a,b,fn){const s=D.series[key];if(!s)return null;const i0=lb(T,a),i1=Math.min(N-1,lb(T,b));let acc=[];for(let i=i0;i<=i1;i++)if(s[i]!=null)acc.push(s[i]);return acc.length?fn(acc):null}
@@ -707,8 +786,19 @@ function tile(k,v,d,status,shared){const t=h('div',{class:'tile'},h('div',{class
  if(status){const[lvl,txt]=status,icon={good:'✓',warning:'!',serious:'!',critical:'✕'}[lvl];t.append(h('div',{class:'status'},h('i',{style:'background:'+css('--'+lvl)},icon),txt))}return t}
 function tiles(){const el=document.getElementById('tiles');el.replaceChildren();const[a,b]=R;
  el.append(tile('Range',fmtDur(b-a),wall(a)+' → '+wall(b)));
- const llm=D.actions.filter(x=>x[6]&&x[0]>=a&&x[1]<=b);let pt=0,gt=0,busy=0;for(const x of llm){pt+=(x[7]&&x[7].prompt_tok)||0;gt+=(x[7]&&x[7].gen_tok)||0;busy+=x[1]-x[0]}
- el.append(tile('LLM calls',String(llm.length),si(pt)+' prompt · '+si(gt)+' generated tokens'));
+ const llm=D.actions.filter(x=>x[6]&&x[0]>=a&&x[1]<=b);let pt=0,gt=0,na=0,nm=0;for(const x of llm){pt+=(x[7]&&x[7].prompt_tok)||0;gt+=(x[7]&&x[7].gen_tok)||0;const k=mkind(x);if(k==='agent')na++;else if(k==='mllm')nm++}
+ el.append(tile('LLM calls',String(llm.length),(na||nm?na+' agent · '+nm+' memory system · ':'')+si(pt)+' prompt · '+si(gt)+' generated tokens'));
+ {// episode time by who was working: the WHO pieces inside the range (and inside episodes, when any)
+  const eps=D.episodes.filter(e=>e[1]>a&&e[0]<b);const epT=eps.length?eps.reduce((t,e)=>t+Math.min(e[1],b)-Math.max(e[0],a),0):b-a;
+  const C=eps.length?(s,e)=>{let t=0;for(const ep of eps){const lo=Math.max(s,ep[0],a),hi=Math.min(e,ep[1],b);if(hi>lo)t+=hi-lo}return t}:(s,e)=>Math.max(0,Math.min(e,b)-Math.max(s,a));
+  const be=D.memory_backend||'memory system',W={};for(const sg of WHO){if(sg.e<a||sg.s>b)continue;const d=C(sg.s,sg.e);if(d>0)W[sg.label]=(W[sg.label]||0)+d}
+  const n={rmem:0,mllm:0,upd:0,ret:0,embed:0,store:0};let mgen=0;
+  for(const x of D.actions){if(x[1]<a||x[0]>b)continue;const k=mkind(x);if(k==='upd'||k==='ret'){if(x[5])n[k]++}else if(k in n){n[k]++;if(k==='mllm')mgen+=(x[7]&&x[7].gen_tok)||0}}
+  const g=l=>W[l]||0,agent=g('agent LLM call'),mllm=Object.keys(W).filter(l=>l.startsWith(be+' LLM call')).reduce((t,l)=>t+W[l],0),memb=g(be+' embedding call'),mst=g(be+' store write'),mpy=g(be+' (python)'),mem=mllm+memb+mst+mpy,env=g('environment');
+  if(epT>0&&(agent||mem)){const pc=v=>{const x=100*v/epT;return fmtDur(v)+' ('+(x>=10?x.toFixed(0):x>=1?x.toFixed(1):x>=.1?x.toFixed(1):x>0?'<0.1':'0')+'%)'},other=Math.max(0,epT-agent-mem-env);
+   const st=mem>agent?['warning',be+' took more of the time than the agent\'s own LLM calls']:['good','the agent\'s own LLM calls took most of the time'];
+   el.append(tile(eps.length?'Episode time: who was working':'Time in range: who was working',fmtDur(epT),'agent LLM '+pc(agent)+' · '+be+' '+pc(mem)+' · environment '+pc(env)+' · runner between calls '+pc(other),st));
+   el.append(tile('Memory system · '+be,fmtDur(mem),'of '+fmtDur(epT)+' · ' +n.upd+' updates · '+n.ret+' retrievals · '+n.rmem+' calls, mean '+fmtDur(n.rmem?mem/n.rmem:0)+' · '+n.mllm+' LLM calls, '+si(mgen)+' generated tokens · inside: LLM '+pc(mllm)+', embeddings '+pc(memb)+' ('+n.embed+'), store writes '+pc(mst)+' ('+n.store+'), its Python '+pc(mpy)))}}
  for(const g of D.dims.gpu){if(off.gpu.has(g))continue;const u=stat('gutil|'+g,a,b,mean),thr=stat('_thr|'+g,a,b,mean),tm=stat('gtemp|'+g,a,b,max),sm=stat('gsm|'+g,a,b,mean);
   const pct=thr==null?null:thr*100;const st=pct==null?null:pct>5?['critical',sig(pct)+'% of time thermal/HW-throttled']:pct>0?['warning',sig(pct)+'% of time throttled']:['good','no thermal throttling'];
   const gi=((D.hardware&&D.hardware.gpus)||[]).find(x=>'GPU '+x.index===g),gm=stat('gmem|'+g,a,b,max);
@@ -749,17 +839,23 @@ function buildFilters(){const f=document.getElementById('filters');rangeSel=h('s
  const reset=h('button',{},'Reset zoom');reset.onclick=()=>{rangeSel.value='all';setRange(FULL.slice())};
  f.append(h('div',{class:'fgroup'},h('span',{class:'lbl'},'Range'),rangeSel,reset,h('span',{class:'rangetxt',id:'rtxt'})));
  const secs=[...new Set(D.panels.map(p=>p.sec))];f.append(chipRow('Sections','sec',secs));
- f.append(chipRow('Groups','group',D.dims.group,g=>color('group',g)));
+ {const gr=chipRow('Groups','group',D.dims.group,g=>color('group',g));const be=D.memory_backend;
+  if(be&&D.dims.group.includes('memory')){const keep=new Set(['memory','llm','embed']);const btn=h('button',{class:'chip',style:'margin-left:10px;border-style:dashed'},'only '+be);let on=false;
+   btn.onclick=()=>{on=!on;btn.classList.toggle('on',on);const q=document.getElementById('whoq');
+    if(on){for(const g of D.dims.group)if(!keep.has(g))off.group.add(g);q.value=be}else{for(const g of D.dims.group)off.group.delete(g);q.value=''}
+    for(const c of gr.querySelectorAll('.chip'))if(!c.style.borderStyle)c.classList.toggle('off',off.group.has(c.textContent));applyFilters()};
+   gr.append(btn)}
+  f.append(gr)}
  if(D.dims.gpu.length)f.append(chipRow('GPUs','gpu',D.dims.gpu,g=>color('gpu',g)));
  if(D.dims.iface.length){for(const i of D.dims.iface)if(!/^(lo|ib|en|eth)/.test(i))off.iface.add(i);f.append(chipRow('Interfaces','iface',D.dims.iface,i=>color('iface',i)))}
  if(D.dims.server.length)f.append(chipRow('vLLM','server',D.dims.server,s=>color('server',s)));
- const og=h('div',{class:'fgroup'},h('span',{class:'lbl'},'Overlays'));for(const[k,lab]of[['episodes','episode boundaries'],['throttle','throttle bands: GPU charts'],['throttleAll','throttle bands: all charts']]){
+ const og=h('div',{class:'fgroup'},h('span',{class:'lbl'},'Overlays'));for(const[k,lab]of[['episodes','episode boundaries'],['caller','LLM caller bands: agent vs memory system'],['throttle','throttle bands: GPU charts'],['throttleAll','throttle bands: all charts']]){
   const c=h('button',{class:'chip'+(ovl[k]?'':' off')},lab);c.onclick=()=>{ovl[k]=!ovl[k];c.classList.toggle('off');redrawAll()};og.append(c)}f.append(og)}
 // ---------------------------------------------------------------- start
 async function load(){const b64=document.getElementById('data').textContent.trim();const bin=atob(b64);const u=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
  if(typeof DecompressionStream==='undefined')throw new Error('This browser has no DecompressionStream; open the file in a current Chrome, Edge, Firefox or Safari.');
  const txt=await new Response(new Blob([u]).stream().pipeThrough(new DecompressionStream('gzip'))).text();return JSON.parse(txt)}
-load().then(d=>{D=d;T=D.t;N=T.length;FULL=[T[0],T[N-1]];R=FULL.slice();
+load().then(d=>{D=d;T=D.t;N=T.length;FULL=[T[0],T[N-1]];R=FULL.slice();whoBuild();
  document.getElementById('loading').remove();document.getElementById('app').style.display='';
  document.getElementById('sub').textContent=D.run+(D.host?'  ·  '+D.host:'')+'  ·  '+N+' samples every '+D.period+' s'+(D.gaps.length?'  ·  '+D.gaps.length+' sampler gaps':'')+(D.hw&&D.hw.reason?'  ·  HW counters off: '+D.hw.reason:'');
  {const hw=document.getElementById('hw');if(D.hardware_text){hw.append(h('b',{},'Hardware: '),D.hardware_text)}
@@ -770,7 +866,7 @@ load().then(d=>{D=d;T=D.t;N=T.length;FULL=[T[0],T[N-1]];R=FULL.slice();
  const host=document.getElementById('sections');let sec=null,grid=null;
  for(const p of D.panels){if(p.sec!==sec){sec=p.sec;const s=h('section',{'data-sec':sec},h('h2',{},sec));grid=h('div',{class:'grid'});s.append(grid);host.append(s)}
   const c=new Chart(p,grid);charts.push(c);io.observe(c.card)}
- document.getElementById('opq').addEventListener('input',table);
+ document.getElementById('opq').addEventListener('input',table);document.getElementById('whoq').addEventListener('input',whoTable);document.getElementById('whomin').addEventListener('change',whoTable);
  let rt;addEventListener('resize',()=>{clearTimeout(rt);rt=setTimeout(redrawAll,120)});
  setRange(FULL.slice());applyFilters()}).catch(e=>{document.getElementById('loading').textContent='Could not load the data: '+e.message});
 </script></body></html>

@@ -92,6 +92,16 @@ if [[ "${ASP_LABELER:-llm}" != off && -z "${ASP_LABELER_BASE_URL:-}" && "$WORKLO
     fi
 fi
 # Slurm runs a copy of the script, so pass the repo root explicitly.
+# ASP_ONE_CHIP=1 (after the labeler block: sbatch keeps the LAST --gres and --cpus-per-task): one
+# whole CPU chip instead of the whole node: 4 GPUs + 32 cores bound to the
+# GPUs' NUMA domains (half of an H200 node). lib.sh require_one_chip requeues the job when Slurm
+# hands over halves of two different chips. Shorter queue than --exclusive, billed as 4 GPUs;
+# the chip's L3, memory controllers and PCIe are ours, power and cooling stay shared.
+if [[ "${ASP_ONE_CHIP:-0}" == 1 && "$WORKLOAD" != label ]]; then
+    excl+=(--gres=gpu:h200:4 --cpus-per-task=32 --gres-flags=enforce-binding)
+    export ASP_REQUIRE_ONE_CHIP=1
+fi
+
 # shellcheck disable=SC2086
 sbatch --job-name="$jobname" --output="$ASP_RUNS_DIR/slurm-%j.log" \
     --export=ALL,ASP_ROOT="$ASP_ROOT" ${ASP_SLURM_ARGS:-} "${excl[@]}" "$@" \

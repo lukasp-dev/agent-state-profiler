@@ -138,7 +138,52 @@ load_site() {
 # run needs must already be on disk: the MemoryArena datasets in the HF cache (HF_HOME), the
 # AMA-Bench files (run_ama_bench.sh downloads them before entering), the staged models.
 #   ASP_IN_NETNS=1   set inside: tells queue_site_update to leave sbatch to the outer copy
+# One whole CPU chip (ASP_REQUIRE_ONE_CHIP=1): the job asked for 4 GPUs + 32 cores with
+# --gres-flags=enforce-binding (submit_slurm.sh ASP_ONE_CHIP=1), which makes Slurm hand over two
+# of the node's four 16-core NUMA domains in full. That is one chip, with its L3 cache, memory
+# controllers and PCIe to ourselves, only if the two domains are the two halves of the same
+# chip; Slurm lists the node as 4 sockets and cannot be told which pairs form a chip. So check
+# at start-up (scripts/one_chip.py) and, when the halves come from different chips, requeue the
+# job (same id and options, eligible again in ASP_ONE_CHIP_RETRY_MIN minutes so the freed slot
+# goes to someone else), up to ASP_ONE_CHIP_MAX_RETRIES times. Must run outside the network
+# namespace: scontrol needs the network. Costs a few seconds of the allocation per attempt.
+require_one_chip() {
+    [[ "${ASP_REQUIRE_ONE_CHIP:-0}" == 1 && -n "${SLURM_JOB_ID:-}" && -z "${ASP_IN_NETNS:-}" ]] || return 0
+    local verdict rc
+    verdict=$({
+        echo "cpus $(grep Cpus_allowed_list /proc/self/status | cut -f2)"
+        for n in /sys/devices/system/node/node*; do
+            c=$(cut -d, -f1 "$n/cpulist" | cut -d- -f1)
+            echo "node ${n##*node} $(cat /sys/devices/system/cpu/cpu$c/topology/physical_package_id 2>/dev/null || echo ?) $(cat "$n/cpulist")"
+        done
+        nvidia-smi --query-gpu=index,pci.bus_id --format=csv,noheader 2>/dev/null | while IFS=, read -r i bus; do
+            b=$(echo "$bus" | tr -d ' ' | tr 'A-F' 'a-f' | sed 's/^0000//; s/^00000000/0000/')
+            f=$(ls -d /sys/bus/pci/devices/*"${b: -12}" 2>/dev/null | head -1)
+            echo "gpu $i $(cat "$f/numa_node" 2>/dev/null || echo ?)"
+        done
+    } | python3 "$ASP_ROOT/scripts/one_chip.py") && rc=0 || rc=$?
+    export ASP_ONE_CHIP_RESULT="$verdict"
+    if [[ $rc -eq 0 ]]; then
+        echo "one chip: $verdict"
+        return 0
+    fi
+    local f="$ASP_RUNS_DIR/.one-chip-retries.$SLURM_JOB_ID" n=0 max="${ASP_ONE_CHIP_MAX_RETRIES:-8}"
+    [[ -f "$f" ]] && n=$(cat "$f")
+    n=$((n + 1)); echo "$n" > "$f"
+    if [[ $n -gt $max ]]; then
+        echo "one chip: $verdict; giving up after $max requeues (ASP_ONE_CHIP_MAX_RETRIES), job ends without a run" >&2
+        rm -f "$f"
+        exit 1
+    fi
+    echo "one chip: $verdict; attempt $n of $max on $(hostname -s): requeueing, eligible again in ${ASP_ONE_CHIP_RETRY_MIN:-5} min" >&2
+    scontrol requeue "$SLURM_JOB_ID" || { echo "requeue failed; running here anyway" >&2; return 0; }
+    scontrol update JobId="$SLURM_JOB_ID" StartTime="now+${ASP_ONE_CHIP_RETRY_MIN:-5}minutes" 2> /dev/null || true
+    sleep 120     # Slurm ends this script once the requeue takes effect
+    exit 0
+}
+
 enter_netns() {
+    require_one_chip
     [[ "${ASP_NETNS:-1}" == 1 && -z "${ASP_IN_NETNS:-}" ]] || return 0
     local script="${BASH_SOURCE[1]}" rc=0
     if ! command -v unshare > /dev/null || ! unshare -Urn true 2> /dev/null; then
@@ -180,6 +225,7 @@ new_run_dir() {
         if [[ -n "${ASP_IN_NETNS:-}" ]]; then echo "network namespace: private (lo counts only this job)"; else echo "network namespace: host (lo is node-wide)"; fi
         echo "job cpus: $(grep Cpus_allowed_list /proc/self/status | cut -f2)"
         echo "job mem nodes: $(grep Mems_allowed_list /proc/self/status | cut -f2)"
+        [[ -n "${ASP_ONE_CHIP_RESULT:-}" ]] && echo "one chip: $ASP_ONE_CHIP_RESULT"
         for n in /sys/devices/system/node/node*; do
             c=$(cut -d, -f1 "$n/cpulist" | cut -d- -f1)
             echo "$(basename "$n"): cpus $(cat "$n/cpulist") chip $(cat /sys/devices/system/cpu/cpu$c/topology/physical_package_id 2>/dev/null)"
@@ -407,7 +453,10 @@ stage_model() {
         echo "$src"; return 0
     fi
     t0=$(date +%s.%N)
-    if ( cd "$src" && find . -type f -printf '%s %p\n' | sort -rn | cut -d' ' -f2- \
+    # directories first, in one process: parallel cp --parents racing to create the same
+    # subdirectory (HF's .cache) fails with "cannot make directory: File exists" (job 17457840)
+    if ( cd "$src" && find . -type d -print0 | xargs -0 -I{} mkdir -p "$dest"/{} \
+            && find . -type f -printf '%s %p\n' | sort -rn | cut -d' ' -f2- \
             | xargs -P "${ASP_STAGE_JOBS:-4}" -I{} cp --parents {} "$dest"/ ); then
         if [[ "$(_file_bytes "$dest")" == "$bytes" ]]; then
             echo "$bytes" > "$dest/.asp-complete"

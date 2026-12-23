@@ -32,6 +32,19 @@ export interface Hardware {
 export const GIB = 2 ** 30
 export const gib = (b: number | null | undefined, d = 0) => (b == null ? '' : b >= 1024 * GIB ? `${(b / GIB / 1024).toPrecision(2)} TiB` : `${(b / GIB).toFixed(d)} GiB`)
 
+// analysis/memory_split.py: episode wall time by who was working (seconds), counts, tokens
+export interface MemorySplit {
+  backend: string | null
+  episodes: number
+  episode_s: number
+  agent_llm_s: number; agent_llm_calls: number; agent_gen_tok: number; agent_prompt_tok: number
+  memory_s: number; memory_llm_s: number; memory_llm_calls: number; memory_gen_tok: number; memory_prompt_tok: number
+  memory_embed_s: number; memory_embed_calls: number; memory_store_s: number; memory_store_calls: number; memory_other_s: number
+  memory_updates: number; memory_update_s: number; memory_retrievals: number; memory_retrieval_s: number
+  env_s: number; env_calls: number
+  other_s: number
+}
+
 export interface Run {
   handle: string
   date: string
@@ -47,6 +60,7 @@ export interface Run {
   os_requests: { create: number; update: number; access: number; release: number } | null
   labeler: { segments_asked?: number; segments_failed?: number; label_delay_ms?: { p50: number; p90: number } } | null
   gpu_check: GpuCheck | null
+  memory: MemorySplit | null
   hardware: Hardware | null
   views: string[]
   files: Record<string, string>
