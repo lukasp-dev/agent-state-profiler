@@ -207,6 +207,10 @@ def _from_vllm_logs(run, hw):
                             srv['max_model_len'] = d.get('max_model_len')
                             srv['gpu_memory_utilization'] = d.get('gpu_memory_utilization')
                             srv['role'] = 'embedding' if d.get('runner') == 'pooling' else 'chat'
+                            # a fixed KV size (--kv-cache-memory-bytes, ASP_LLM_KV_BYTES) skips vLLM's
+                            # "Available KV cache memory" line; without it the KV charts had no size
+                            if d.get('kv_cache_memory_bytes'):
+                                srv['kv_cache_gib'] = int(d['kv_cache_memory_bytes']) / 2**30
                     elif 'kv_cache_gib' not in srv and (k := _KV_GIB.search(line)):
                         srv['kv_cache_gib'] = float(k.group(1))
                     elif 'kv_cache_tokens' not in srv and (k := _KV_TOK.search(line)):
