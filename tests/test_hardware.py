@@ -1,6 +1,5 @@
 """analysis/hardware.py reads a run's capacities from the files every run has."""
 import json
-from pathlib import Path
 
 from agent_state_profiler.analysis.hardware import hardware
 

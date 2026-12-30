@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="760" viewBox="0 0 1400 760" font-family="Inter, Noto Sans, Noto Sans CJK KR, sans-serif"><defs><marker id="ah" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8a8a8a"/></marker></defs><rect width="100%" height="100%" fill="#ffffff"/><text x="24" y="34" font-size="20" font-weight="700" fill="#1d1d1f">Figure 4. From the Action–State graph to memory: how a hint reaches the OS</text><rect x="24" y="60" width="290" height="480" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="36" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">1  What the run records</text>
+<rect x="44" y="100" width="250" height="150" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="125" font-size="15" font-weight="700" fill="#1d1d1f">state_access (per access)</text>
+<text x="56" y="145.0" font-size="12" fill="#6b6b6b">action_id: innermost traced action</text>
+<text x="56" y="163.0" font-size="12" fill="#6b6b6b">access: CREATE / READ / UPDATE / DELETE</text>
+<text x="56" y="181.0" font-size="12" fill="#6b6b6b">state_id: backend id or content hash</text>
+<text x="56" y="199.0" font-size="12" fill="#6b6b6b">object kind, backend, location, size</text>
+<text x="56" y="217.0" font-size="12" fill="#6b6b6b">shopping run: 287 states, 1,908 edges</text>
+<rect x="44" y="270" width="250" height="110" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="295" font-size="15" font-weight="700" fill="#1d1d1f">state_derive</text>
+<text x="56" y="315.0" font-size="12" fill="#6b6b6b">COPY_OF, SPLIT_OF: same bytes elsewhere</text>
+<text x="56" y="333.0" font-size="12" fill="#6b6b6b">EXTRACTED_FROM, SUMMARY_OF: via an LLM</text>
+<text x="56" y="351.0" font-size="12" fill="#6b6b6b">CONTAINS: prompts, memory contexts</text>
+<rect x="44" y="400" width="250" height="124" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="425" font-size="15" font-weight="700" fill="#1d1d1f">Object kinds (this workload)</text>
+<text x="56" y="445.0" font-size="12" fill="#6b6b6b">webshop.catalog, webshop.session</text>
+<text x="56" y="463.0" font-size="12" fill="#6b6b6b">env.task_state, env.observation</text>
+<text x="56" y="481.0" font-size="12" fill="#6b6b6b">runner.llm_prompt, runner.llm_completion</text>
+<text x="56" y="499.0" font-size="12" fill="#6b6b6b">runner.prompt_message, memory_chunk,</text>
+<text x="56" y="517.0" font-size="12" fill="#6b6b6b">runner.memory_context, mem0.memory</text>
+<rect x="340" y="60" width="320" height="480" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="352" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">2  Taxonomy state (the high-level mapping)</text>
+<rect x="360" y="100" width="280" height="140" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="372" y="125" font-size="15" font-weight="700" fill="#1d1d1f">function</text>
+<text x="372" y="145.0" font-size="12" fill="#6b6b6b">Semantic · Episodic · Procedural ·</text>
+<text x="372" y="163.0" font-size="12" fill="#6b6b6b">Execution · Persona</text>
+<text x="372" y="181.0" font-size="12" fill="#6b6b6b">fixed by kind for some objects, else</text>
+<text x="372" y="199.0" font-size="12" fill="#6b6b6b">labeled from content, per segment, by the</text>
+<text x="372" y="217.0" font-size="12" fill="#6b6b6b">labeler LLM (run-time: p50 1.1 s after creation)</text>
+<rect x="360" y="260" width="280" height="70" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="372" y="285" font-size="15" font-weight="700" fill="#1d1d1f">location</text>
+<text x="372" y="305.0" font-size="12" fill="#6b6b6b">internal (held by the agent) / external</text>
+<text x="372" y="323.0" font-size="12" fill="#6b6b6b">(the world: page, catalog, DB)</text>
+<rect x="360" y="350" width="280" height="70" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="372" y="375" font-size="15" font-weight="700" fill="#1d1d1f">volatile</text>
+<text x="372" y="395.0" font-size="12" fill="#6b6b6b">values the world can change (price,</text>
+<text x="372" y="413.0" font-size="12" fill="#6b6b6b">stock, result lists); set by the labeler</text>
+<text x="360" y="450" font-size="12" font-weight="400" text-anchor="start" fill="#6b6b6b">Run 17498647, labels at the end of the run:</text>
+<text x="360" y="468" font-size="12" font-weight="400" text-anchor="start" fill="#6b6b6b">Semantic 127 · Execution 76 · Episodic 14 · Unknown 70</text>
+<text x="360" y="486" font-size="12" font-weight="400" text-anchor="start" fill="#6b6b6b">47% of states had their label before their first use</text>
+<text x="360" y="504" font-size="12" font-weight="400" text-anchor="start" fill="#6b6b6b">(68% of the labeled ones); 66 were used unlabeled.</text>
+<rect x="690" y="60" width="370" height="480" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="702" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">3  Adapter: online hints per state</text>
+<rect x="710" y="100" width="330" height="160" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="722" y="125" font-size="15" font-weight="700" fill="#1d1d1f">Hints (adapter/model.py, hints.py)</text>
+<text x="722" y="145.0" font-size="12" fill="#6b6b6b">expected_reuse: next_turn / in_task / later_task / none</text>
+<text x="722" y="163.0" font-size="12" fill="#6b6b6b">priority: low / medium / high</text>
+<text x="722" y="181.0" font-size="12" fill="#6b6b6b">discardable: yes / no</text>
+<text x="722" y="199.0" font-size="12" fill="#6b6b6b">reconstructability: exact / inexact / impossible</text>
+<text x="722" y="217.0" font-size="12" fill="#6b6b6b">reconstruction cost bucket · sharing (users)</text>
+<text x="722" y="235.0" font-size="12" fill="#6b6b6b">RulesPolicy: kind + taxonomy state + facts seen so far</text>
+<text x="722" y="253.0" font-size="12" fill="#6b6b6b">HistoryPolicy: most common value in earlier runs</text>
+<rect x="710" y="280" width="330" height="244" rx="8" fill="#fff" stroke="#00a888" stroke-width="1.6"/>
+<text x="722" y="305" font-size="15" font-weight="700" fill="#1d1d1f">Examples of the rules (kind, state, state_derive)</text>
+<text x="722" y="325.0" font-size="12" fill="#6b6b6b">a prompt: read once, then reuse = none</text>
+<text x="722" y="343.0" font-size="12" fill="#6b6b6b">a memory record (mem0.memory): never discardable,</text>
+<text x="722" y="361.0" font-size="12" fill="#6b6b6b">  reuse later_task (113 later reads were seen)</text>
+<text x="722" y="379.0" font-size="12" fill="#6b6b6b">an Execution state whose task ended: discardable</text>
+<text x="722" y="397.0" font-size="12" fill="#6b6b6b">COPY_OF with the source alive: reconstruct exactly</text>
+<text x="722" y="415.0" font-size="12" fill="#6b6b6b">an observation or completion: a snapshot, impossible</text>
+<text x="722" y="433.0" font-size="12" fill="#6b6b6b">retrieved or included in a prompt → priority high</text>
+<text x="722" y="451.0" font-size="12" fill="#6b6b6b">every new fact (read, included, task end)</text>
+<text x="722" y="469.0" font-size="12" fill="#6b6b6b">  re-evaluates the hints of that state</text>
+<rect x="1090" y="60" width="286" height="480" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="1102" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">4  Hint word → OS side</text>
+<rect x="1110" y="100" width="246" height="130" rx="8" fill="#efeafc" stroke="#9887ef" stroke-width="1.6"/>
+<text x="1122" y="125" font-size="15" font-weight="700" fill="#1d1d1f">Hint word (hints.pack)</text>
+<text x="1122" y="145.0" font-size="12" fill="#6b6b6b">FULL: 17 bits in one 32-bit word per</text>
+<text x="1122" y="163.0" font-size="12" fill="#6b6b6b">state object (an object table entry)</text>
+<text x="1122" y="181.0" font-size="12" fill="#6b6b6b">PTE3: 3 bits that fit the x86-64 PTE</text>
+<text x="1122" y="199.0" font-size="12" fill="#6b6b6b">software bits 9–11: [high priority]</text>
+<text x="1122" y="217.0" font-size="12" fill="#6b6b6b">[reused in task] [discardable]</text>
+<rect x="1110" y="250" width="246" height="130" rx="8" fill="#efeafc" stroke="#9887ef" stroke-width="1.6"/>
+<text x="1122" y="275" font-size="15" font-weight="700" fill="#1d1d1f">Requests (adapter/backend.py)</text>
+<text x="1122" y="295.0" font-size="12" fill="#6b6b6b">create(obj, word) · update(obj, word)</text>
+<text x="1122" y="313.0" font-size="12" fill="#6b6b6b">access(obj, edge) · release(obj)</text>
+<text x="1122" y="331.0" font-size="12" fill="#6b6b6b">run 17498647: 286 create, 826 update,</text>
+<text x="1122" y="349.0" font-size="12" fill="#6b6b6b">1,908 access; 467 KB stream;</text>
+<text x="1122" y="367.0" font-size="12" fill="#6b6b6b">3 µs per event (p50)</text>
+<rect x="1110" y="400" width="246" height="124" rx="8" fill="#efeafc" stroke="#9887ef" stroke-width="1.6"/>
+<text x="1122" y="425" font-size="15" font-weight="700" fill="#1d1d1f">Today&#x27;s stand-ins</text>
+<text x="1122" y="445.0" font-size="12" fill="#6b6b6b">LogBackend: the request stream</text>
+<text x="1122" y="463.0" font-size="12" fill="#6b6b6b">ShmBackend: a /dev/shm file per state,</text>
+<text x="1122" y="481.0" font-size="12" fill="#6b6b6b">hints become madvise: WILLNEED</text>
+<text x="1122" y="499.0" font-size="12" fill="#6b6b6b">(reuse soon), COLD (none, low priority),</text>
+<text x="1122" y="517.0" font-size="12" fill="#6b6b6b">PAGEOUT / hole punch (discardable)</text>
+<path d="M294,175 L360,165" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M640,165 L710,180" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M1040,180 L1110,160" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M1233,230 L1233,250" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M1233,380 L1233,400" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<rect x="44" y="570" width="1332" height="170" rx="8" fill="#fff8f1" stroke="#e76624" stroke-width="1.6"/>
+<text x="56" y="594" font-size="14" font-weight="700" fill="#1d1d1f">Why the OS needs this: what the kernel cannot see on its own (numbers from the shopping runs)</text>
+<text x="56" y="614.0" font-size="12" fill="#6b6b6b">Memory: the job cgroup sat at its 128 GiB limit while 97 GiB of model files streamed through the page cache; the kernel reclaimed 23 GiB by LRU and re-read 2.7 GiB (694 k refaults, 680 major faults).</text>
+<text x="56" y="632.0" font-size="12" fill="#6b6b6b">It cannot know that the 5.5 GB catalog is read every 51 s for the whole run while the staged weights are dead after loading. The adapter knows: webshop.catalog = Semantic / external, reuse later_task; staging files = reuse none.</text>
+<text x="56" y="650.0" font-size="12" fill="#6b6b6b">GPU: one vLLM serves the agent and mem0 in turn, never concurrently (max 1 request running, KV cache 1.4% used): mem0&#x27;s 15.2 min sit on the agent&#x27;s critical path. Priority hints are what a scheduler needs to overlap them.</text>
+<text x="56" y="668.0" font-size="12" fill="#6b6b6b">Timing: labels arrive 1.1 s after a state is created and half of the states are used before that, so the first hint comes from kind-based rules; replay: priority 77% right at creation and 83% at the end, discardable 99.3%,</text>
+<text x="56" y="686.0" font-size="12" fill="#6b6b6b">reconstructability 91%, no unsafe use after a discardable hint; reuse at creation only 36%, because 176 of 301 states were still &quot;unknown&quot; when created (their label had not arrived).</text></svg>

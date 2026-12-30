@@ -37,6 +37,27 @@ def _install_hooks() -> None:
         observe(cls, "_post", "memory.http", around=st.around_runner_memory_post)
 
 
+def _longcontext_tokenizer() -> None:
+    """AMA-Bench's longcontext loads its tokenizer from the config's `model`, which for a vLLM
+    server is the served name (Qwen/Qwen3.8-27B), not a path: offline that fails, and without a
+    tokenizer it does not truncate at all (23809-token prompt + 8192 answer > 32000, HTTP 400,
+    job 17856791). Load it from the served weights (ASP_LLM_MODEL) instead; the cut stays
+    AMA-Bench's own (first 70% / last 30% of the budget)."""
+    from src.method.longcontext import LongContextMethod
+
+    original = LongContextMethod.__init__
+
+    def init(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        path = os.environ.get("ASP_LLM_MODEL")
+        if self.tokenizer is None and path:
+            from transformers import AutoTokenizer
+            self.tokenizer = AutoTokenizer.from_pretrained(path)
+            event("ama_longcontext_tokenizer", path=path, max_model_length=self.max_model_length,
+                  max_response_tokens=self.max_response_tokens)
+    LongContextMethod.__init__ = init
+
+
 def main() -> None:
     sys.path.insert(0, str(AMA))
     os.chdir(AMA)  # its configs and defaults are relative to the repo root
@@ -44,6 +65,7 @@ def main() -> None:
 
     memory_server_method.register()
     _install_hooks()
+    _longcontext_tokenizer()
     event("session_start", definition="AMA-Bench run", command=sys.argv[1:])
     sys.argv = [str(AMA / "src" / "run.py"), *sys.argv[1:]]
     try:

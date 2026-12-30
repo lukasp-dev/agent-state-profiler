@@ -3,6 +3,9 @@
 
     python -m agent_state_profiler.analysis.hardware <run dir>     # prints the summary
 
+Read by mem0_ops.py, views/resource_view.py and views/site.py, so every page shows the same
+capacities next to its percentages.
+
     hardware(run) -> dict
       host        node name
       gpus        one per visible GPU: index, name, mem_total (bytes), power_limit_w,
@@ -28,12 +31,15 @@ Sources, in order of preference:
   vllm*.log         the servers' own start-up lines (max_model_len, KV cache size, weights)
   host.txt          node name
 """
+import ast
 import json
 import re
 import sys
 from pathlib import Path
 
 GIB = 2 ** 30
+VLLM_LOG_LINES_READ = 4000     # the start-up lines that hold the server's settings come first
+RES_HEADER_LINES = 3           # res_meta and the first res_sample are among the first lines
 # vllm.log -> llm, vllm-embed.log -> embed, vllm-labeler.log -> labeler, vllm-<x>.log -> x
 _LOG = re.compile(r'^vllm(?:-(.+))?\.log$')
 
@@ -45,6 +51,7 @@ def _fill(d, key, value):
 
 
 def _json_lines(path, limit=None):
+    """Records of the first `limit` lines of a JSON-lines file (none when it cannot be read)."""
     try:
         with open(path) as f:
             for i, line in enumerate(f):
@@ -61,7 +68,7 @@ def _json_lines(path, limit=None):
 def _from_meta(run, hw):
     """res_meta.capacity and the first sample of resources.jsonl."""
     meta, first = None, None
-    for r in _json_lines(run / 'resources.jsonl', limit=3):
+    for r in _json_lines(run / 'resources.jsonl', limit=RES_HEADER_LINES):
         if r.get('kind') == 'res_meta' and meta is None:
             meta = r
         elif r.get('kind') == 'res_sample' and first is None:
@@ -95,6 +102,7 @@ _SMI_CSV = re.compile(r'^(\d+), (.+?), ([\d.]+) W, ([\d.]+) W, ([\d.]+) W, ([\d.
 
 
 def _from_gpu_info(run, hw):
+    """Name, memory, power cap, bus id and max clocks of each GPU from nvidia-smi's output."""
     try:
         lines = (run / 'gpu-info.txt').read_text(errors='replace').splitlines()
     except OSError:
@@ -129,6 +137,7 @@ def _from_gpu_info(run, hw):
 
 
 def _cpulist(s):
+    """Number of CPUs in a cpulist ('0-3,8,10-11' -> 7)."""
     n = 0
     for part in s.split(','):
         part = part.strip()
@@ -143,6 +152,7 @@ def _cpulist(s):
 
 
 def _from_placement(run, hw):
+    """Job / node cores, NUMA nodes, each GPU's NUMA node, network namespace."""
     try:
         txt = (run / 'placement.txt').read_text(errors='replace')
     except OSError:
@@ -172,7 +182,7 @@ _LOAD = re.compile(r'Model loading took ([\d.]+) GiB')
 
 
 def _from_vllm_logs(run, hw):
-    import ast
+    """Settings and KV-cache size of each vLLM server, from its start-up log lines."""
     for path in sorted(run.glob('vllm*.log')):
         m = _LOG.match(path.name)
         if not m:
@@ -182,7 +192,7 @@ def _from_vllm_logs(run, hw):
         try:
             with open(path, errors='replace') as f:
                 for i, line in enumerate(f):
-                    if i > 4000:
+                    if i > VLLM_LOG_LINES_READ:
                         break
                     if 'non-default args' in line and 'model' not in srv:
                         a = _ARGS.search(line)
@@ -214,6 +224,7 @@ def _from_vllm_logs(run, hw):
 
 
 def hardware(run):
+    """The machine of a run (module doc), from every source the run directory has."""
     run = Path(run)
     hw = dict(host=None, gpus=[], cpu={}, memory={}, servers={}, sources=[])
     _from_meta(run, hw)
@@ -227,6 +238,7 @@ def hardware(run):
 
 
 def gib(b, digits=0):
+    """Bytes as '140 GiB' ('2 TiB' from 1024 GiB on); None stays None."""
     if b is None:
         return None
     v = b / GIB
@@ -246,6 +258,7 @@ def gpu_summary(hw):
 
 
 def describe(hw):
+    """One line for a page header: GPUs, cores, RAM, each vLLM server's KV cache."""
     parts = []
     if hw.get('gpus'):
         parts.append(gpu_summary(hw))

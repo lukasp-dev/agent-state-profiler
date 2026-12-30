@@ -16,6 +16,9 @@ runner writes episode_start, the memory service writes memory.update.* roots; no
 needed, so this also works for runs without the resource sampler.
 
   python -m agent_state_profiler.analysis.memory_split <run dir>       prints the split
+
+views/site.py stores split() in each run's record (the website's run summary);
+views/resource_view.py uses backend_of() to name the memory backend.
 """
 import json
 import re
@@ -26,6 +29,8 @@ from agent_state_profiler.opnames import canon
 
 STORE_RE = re.compile(r'sqlite|qdrant|vector|store|faiss|chroma|index|graph|neo4j|\bdb\b|history|upsert|insert', re.I)
 EMBED_RE = re.compile(r'embed', re.I)
+MEMORY_ROOT_PREFIXES = ('memory.update.', 'memory.retrieval.', 'memory.init.')
+NS_PER_S = 1e9
 
 
 def kind(op, group):
@@ -72,7 +77,7 @@ def _actions(run):
                     if e.get('parent_action_id'):
                         children.add(e['parent_action_id'])
                     op = canon(e.get('operation')) or ''
-                    if op.startswith(('memory.update.', 'memory.retrieval.', 'memory.init.')) and e.get('parent_action_id') is None:
+                    if op.startswith(MEMORY_ROOT_PREFIXES) and e.get('parent_action_id') is None:
                         memory_pids.add(e.get('pid'))
                 elif k in ('action_end', 'action_error'):
                     st = starts.pop(e.get('action_id'), None)
@@ -98,10 +103,25 @@ def _actions(run):
     return acts, eps, runner_pids, memory_pids
 
 
+def _seconds_in(episodes, a, b):
+    """Seconds of [a, b] (ns) inside the episodes."""
+    t = 0
+    for s, e in episodes:
+        lo, hi = max(a, s), min(b, e)
+        if hi > lo:
+            t += hi - lo
+    return t / NS_PER_S
+
+
+def _r1(x):
+    return round(x, 1)
+
+
 def backend_of(ops):
+    """The memory backend: the most common name after memory.update. / .retrieval. / .init."""
     names = {}
     for op in ops:
-        for p in ('memory.update.', 'memory.retrieval.', 'memory.init.'):
+        for p in MEMORY_ROOT_PREFIXES:
             if op.startswith(p):
                 names[op[len(p):]] = names.get(op[len(p):], 0) + 1
     return max(names, key=names.get) if names else None
@@ -113,17 +133,11 @@ def split(run):
     acts, eps, runner_pids, memory_pids = _actions(run)
     if not acts:
         return None
-    group = lambda pid: 'runner' if pid in runner_pids else 'memory' if pid in memory_pids else 'other'
 
-    def clip(a, b):          # seconds of [a, b] inside the episodes
-        t = 0
-        for s, e in eps:
-            lo, hi = max(a, s), min(b, e)
-            if hi > lo:
-                t += hi - lo
-        return t / 1e9
+    def group(pid):
+        return 'runner' if pid in runner_pids else 'memory' if pid in memory_pids else 'other'
 
-    ep_s = sum(e - s for s, e in eps) / 1e9
+    ep_s = sum(e - s for s, e in eps) / NS_PER_S
     out = dict(backend=backend_of(a[2] for a in acts if group(a[3]) == 'memory'), episodes=len(eps), episode_s=round(ep_s, 1))
     secs, counts, gen, prompt = {}, {}, {}, {}
     for s, e, op, pid, root, info, leaf in acts:
@@ -134,29 +148,28 @@ def split(run):
                 continue
         elif k in ('mem_llm', 'mem_embed', 'mem_store', 'mem_other') and not leaf:
             continue        # containers (mem0.add, _add_to_vector_store) hold the leaves' time
-        d = clip(s, e) if eps else (e - s) / 1e9
+        d = _seconds_in(eps, s, e) if eps else (e - s) / NS_PER_S
         secs[k] = secs.get(k, 0) + d
         counts[k] = counts.get(k, 0) + 1
         if info.get('gen_tok'):
             gen[k] = gen.get(k, 0) + int(info['gen_tok'])
         if info.get('prompt_tok'):
             prompt[k] = prompt.get(k, 0) + int(info['prompt_tok'])
-    r1 = lambda x: round(x, 1)
     mem_wall = secs.get('runner_mem', 0)
     mem_llm, mem_embed, mem_store = secs.get('mem_llm', 0), secs.get('mem_embed', 0), secs.get('mem_store', 0)
     out.update(
-        agent_llm_s=r1(secs.get('agent_llm', 0)), agent_llm_calls=counts.get('agent_llm', 0),
+        agent_llm_s=_r1(secs.get('agent_llm', 0)), agent_llm_calls=counts.get('agent_llm', 0),
         agent_gen_tok=gen.get('agent_llm', 0), agent_prompt_tok=prompt.get('agent_llm', 0),
-        memory_s=r1(mem_wall), memory_llm_s=r1(mem_llm), memory_llm_calls=counts.get('mem_llm', 0),
+        memory_s=_r1(mem_wall), memory_llm_s=_r1(mem_llm), memory_llm_calls=counts.get('mem_llm', 0),
         memory_gen_tok=gen.get('mem_llm', 0), memory_prompt_tok=prompt.get('mem_llm', 0),
-        memory_embed_s=r1(mem_embed), memory_embed_calls=counts.get('mem_embed', 0),
-        memory_store_s=r1(mem_store), memory_store_calls=counts.get('mem_store', 0),
-        memory_other_s=r1(max(0, mem_wall - mem_llm - mem_embed - mem_store)),   # its Python outside the leaves
-        memory_updates=counts.get('mem_update', 0), memory_update_s=r1(secs.get('mem_update', 0)),
-        memory_retrievals=counts.get('mem_retrieval', 0), memory_retrieval_s=r1(secs.get('mem_retrieval', 0)),
-        env_s=r1(secs.get('env', 0)), env_calls=counts.get('env', 0),
+        memory_embed_s=_r1(mem_embed), memory_embed_calls=counts.get('mem_embed', 0),
+        memory_store_s=_r1(mem_store), memory_store_calls=counts.get('mem_store', 0),
+        memory_other_s=_r1(max(0, mem_wall - mem_llm - mem_embed - mem_store)),   # its Python outside the leaves
+        memory_updates=counts.get('mem_update', 0), memory_update_s=_r1(secs.get('mem_update', 0)),
+        memory_retrievals=counts.get('mem_retrieval', 0), memory_retrieval_s=_r1(secs.get('mem_retrieval', 0)),
+        env_s=_r1(secs.get('env', 0)), env_calls=counts.get('env', 0),
     )
-    out['other_s'] = r1(max(0, ep_s - out['agent_llm_s'] - out['memory_s'] - out['env_s']))
+    out['other_s'] = _r1(max(0, ep_s - out['agent_llm_s'] - out['memory_s'] - out['env_s']))
     return out
 
 

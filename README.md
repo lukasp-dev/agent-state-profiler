@@ -19,7 +19,7 @@ results are also kept.
 
 ```bash
 git clone --recurse-submodules <this repo> && cd agent-state-profiler
-bash scripts/setup.sh                 # fetch MemoryArena (+ paper port) and AMA-Bench @ pinned commits
+bash scripts/setup/setup.sh                 # fetch MemoryArena (+ paper port) and AMA-Bench @ pinned commits
 cp configs/site.example.env configs/site.env   # then edit for your machine
 ```
 
@@ -42,12 +42,13 @@ You also need:
 
 | Workload | Command | What it runs |
 | --- | --- | --- |
-| Physics (paper Pass E) | `bash scripts/run_physics.sh` | `formal_reasoning_phys`, paper `2310.20045`, backends `bm25 hipporag mem0 letta` |
-| Shopping | `bash scripts/run_shopping.sh` | One bundled-shopping task with Mem0, fully traced |
-| AMA-Bench | `METHOD=mem0 bash scripts/run_ama_bench.sh` | Open-ended QA over long agent trajectories, one memory method |
+| Physics (paper Pass E) | `bash scripts/run/physics.sh` | `formal_reasoning_phys`, paper `2310.20045`, backends `bm25 hipporag mem0 letta` (also `long_context memorag`) |
+| Shopping | `ASP_MEMORY_SYSTEM=mem0 bash scripts/run/shopping.sh` | One bundled-shopping task, fully traced; memory system `mem0` (default) `letta` `hipporag` `memorag` `long_context` `bm25` |
+| AMA-Bench | `METHOD=mem0 bash scripts/run/ama_bench.sh` | Open-ended QA over long agent trajectories, one memory method |
+| BEAM | `METHOD=longcontext SIZE=100K CHATS=1 bash scripts/run/beam.sh` | Probing questions over long chats (100K/500K/1M/10M), BEAM's LLM-judge scoring; methods `longcontext` `rag` `light` (BEAM's own) and `mem0` `memgpt` `hipporag2` `memorag` `server-bm25` `server-longcontext` (memory server) |
 
 Run them directly on a GPU node, or submit them to Slurm with
-`bash scripts/submit_slurm.sh physics|shopping|ama-bench`. Cluster flags come from
+`bash scripts/slurm/submit.sh physics|shopping|ama-bench|beam`. Cluster flags come from
 `ASP_SLURM_ARGS`. Results go to `$ASP_RUNS_DIR/<timestamp>_<workload>[_<jobid>]/`.
 
 Physics follows the paper's `reproduce.sh E` except for the judge. It uses
@@ -78,7 +79,7 @@ Analysis runs offline on a finished run directory (no GPU needed):
 | `python -m agent_state_profiler.analysis.breakdown <run>` | Is the instrumentation complete? Time per category, resources per process group. |
 | `python -m agent_state_profiler.analysis.critical_path <run>` | Where does the agent's wall time go, across processes? What does it wait on, how idle is each server, where is queueing? |
 | `python -m agent_state_profiler.analysis.event_cost <run> [--op letta.summarize]` | For each event (a summarization, a memory update, ...): why it happened, how long it took, what it used meanwhile, what it changed. |
-| `python -m agent_state_profiler.analysis.resource_view <run>` | Monitoring-style HTML (`resource_view.html`): every resource series over time with filters, event timeline, actions table. Each chart names the capacity its values are a share of (GPU memory total, cores allocated, cgroup limit, KV-cache size). |
+| `python -m agent_state_profiler.views.resource_view <run>` | Monitoring-style HTML (`resource_view.html`): every resource series over time with filters, event timeline, actions table. Each chart names the capacity its values are a share of (GPU memory total, cores allocated, cgroup limit, KV-cache size). |
 | `python -m agent_state_profiler.analysis.hardware <run>` | What the machine had: GPU model, memory, power cap and max clocks; the job's and the node's cores; RAM and the cgroup limit; each vLLM server's context length and KV-cache size. |
 | `python -m agent_state_profiler.analysis.gpu_transfers <run>` | With `ASP_NSYS=1`: GPU busy time and H2D / D2H copies per LLM call. |
 
@@ -102,27 +103,41 @@ and the limits (no kernel event tracing without privileges; 1 s resource samples
 ```text
 third_party/MemoryArena/       upstream MemoryArena (submodule, pinned)
 third_party/AMA-Bench/         upstream AMA-Bench (submodule, pinned, unmodified)
-patches/memoryarena/port.patch paper port, applied by scripts/setup.sh
-scripts/                       setup, run_physics.sh, run_shopping.sh, run_ama_bench.sh, run_label.sh, submit_slurm.sh
+third_party/BEAM/              upstream BEAM (submodule, pinned, unmodified; data in chats/)
+patches/memoryarena/port.patch paper port, applied by scripts/setup/setup.sh
+scripts/
+  run/                         entry points: shopping, physics, ama_bench, beam, label, matrix
+  lib.sh, lib/                 shared shell library of the run scripts (lib.sh sources lib/*.sh)
+  slurm/                       submit.sh, update_site.sh (run website), one_chip.py
+  site/                        manage_runs.sh: hide / show / trash / restore runs of the run website
+  setup/                       setup.sh (benchmarks at pinned commits), download_model.sh
+  dev/                         test_netns.sh
 configs/
   site.example.env             cluster paths (copy to site.env)
   shopping/                    shopping run config template
   taxonomy/
     kind_taxonomy_states.json  per object kind: a fixed taxonomy state, by_content or composite
     label_prompt.md            LLM prompt that labels a segment with its taxonomy state
-docs/                          profiling.md (outputs and analysis), scope.md
+docs/                          profiling.md (outputs and analysis), scope.md, architecture.md
 
 src/agent_state_profiler/
-  paths.py                     repo root, MemoryArena checkout, run directory
+  paths.py, opnames.py         repo root / run directory; operation names renamed over time
   tracing/                     runs inside the traced processes and writes trace-*.jsonl
-    trace.py                   action spans, cross-process links, per-call vLLM counters
-    state_access.py            which state each action creates / reads / updates / deletes
-    memory_hooks.py            memory-server hooks for every backend (Mem0, Letta, HippoRAG)
+    trace.py                   observe(): action spans around wrapped methods
+    events.py, action_context.py, streams.py, cross_process.py, llm_metrics.py
+                               event writing, current action, streamed LLM replies, caller ids
+                               over HTTP, per-call vLLM counters
+    state_access.py, states/   which state each action creates / reads / updates / deletes
+                               (states/: core, memory backends, runner, environment)
+    memory_hooks.py            memory-server hooks for every backend (Mem0, Letta, HippoRAG, MemoRAG)
     action_counters.py         per-action CPU / hardware counters
   monitor/                     live, outside the agent, while the run goes
-    progress.py                human-readable progress.log
+    progress.py, ticks.py, tick_hardware.py   human-readable progress.log
     resources.py               1 s resource samples (resources.jsonl): processes, GPU, node
+    system_readers.py, background_readers.py, machine.py, processes.py, prometheus.py
+                               /proc + cgroup, PSS / PCIe / vLLM readers, GPUs, process groups
     hwcounters.py              per-thread hardware counters (perf_event_open)
+    gpu_check.py               GPU health check before a run
   taxonomy/                    taxonomy state of each state (Semantic / Episodic / Procedural / Execution / Persona)
     segments.py                split a state's text into labeling units
     offline_labeler.py         label a finished run, review sample, agreement with people
@@ -133,17 +148,30 @@ src/agent_state_profiler/
     hints.py, backend.py       hint words and where they go (log / shared memory)
     live.py                    what traced processes send to the daemon
     replay.py                  same adapter over a finished run's trace (evaluation)
-  analysis/                    offline, after a run
+  analysis/                    offline, after a run (each module: python -m ... <run dir>)
     state_graph.py             Action-State graph and per-kind / per-taxonomy-state statistics
-    graph_view.py              interactive HTML view of the graph
-    resource_view.py           monitoring-style HTML of resources.jsonl + trace (time series, timeline)
+      state_taxonomy.py, state_hints.py   its taxonomy-state and hint-field parts
+    turn_table.py              per agent turn: where the time went
+    mem0_ops.py                per Mem0 operation: its steps, LLM parts, machine state
+      mem0_steps.py, mem0_series.py
     hardware.py                the capacities behind the percentages: GPU model and memory, cores, RAM, KV cache
-    breakdown.py, critical_path.py, event_cost.py, gpu_transfers.py   time and resource attribution
+    breakdown.py, critical_path.py, span_tree.py, event_cost.py, gpu_transfers.py,
+    memory_split.py, llm_calls.py   time and resource attribution
+    run_files.py               shared readers of trace-*.jsonl and resources.jsonl
+  views/                       what people look at
+    graph_view.py              interactive HTML view of the state graph
+    resource_view.py           monitoring-style HTML of resources.jsonl + trace
+      resource_series.py, resource_panels.py, resource_trace.py, *.html (page templates)
+    site.py                    encrypted data of the run website (web/, React + Vite)
+    manage_runs.py             hide, show, trash, restore runs (the site's Manage page writes the commands)
   workloads/                   how each benchmark is run with tracing on
     llm_options.py             agent LLM request options (thinking budget, caps)
     memoryarena/               traced memory/env servers, WebShop launcher, formal-reasoning runner
     shopping/                  shopping runner, graph export, report
     ama_bench/                 extra AMA-Bench methods on the shared memory server, traced runner
+    beam/                      BEAM runner: its own methods and the memory-server ones, traced
+web/                           run website (React + Vite), deployed to Vercel by slurm/update_site.sh:
+                               run list with filters, New runs (sbatch lines), Manage (hide / trash lines)
 ```
 
 Terms: a **state** is one piece of data in a run (a memory record, a prompt, an observation);

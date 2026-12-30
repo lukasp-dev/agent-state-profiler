@@ -78,7 +78,7 @@ Memory-server hooks are installed when the server first constructs a backend
 (`memory_hooks.py`), so only backends in use are imported. Backends listed in
 `ASP_MEMORY_PREIMPORT` are imported before the server binds its port (HippoRAG starts a
 `multiprocessing.Manager` at import, which must not inherit the listen socket);
-`run_physics.sh` sets it to `$BACKENDS`.
+`run/physics.sh` sets it to `$BACKENDS`.
 
 ## Resource samples (`resources.jsonl`)
 
@@ -98,8 +98,8 @@ exits):
   allocation stalls, compaction, THP.
 - `cgroup`: the job's memory cgroup: `current`, `max`, `peak`, `memory.stat` subset,
   `memory.events`, PSI totals if present.
-- One chip (`ASP_ONE_CHIP=1` on submit_slurm.sh): 4 GPUs + 32 cores with `--gres-flags=enforce-binding`,
-  half an H200 node. lib.sh `require_one_chip` (scripts/one_chip.py) checks at start-up that the
+- One chip (`ASP_ONE_CHIP=1` on slurm/submit.sh): 4 GPUs + 32 cores with `--gres-flags=enforce-binding`,
+  half an H200 node. `require_one_chip` (scripts/lib/placement.sh, with scripts/slurm/one_chip.py) checks at start-up that the
   GPUs and all 32 cores of one chip are the job's; otherwise it requeues the job (eligible again
   after `ASP_ONE_CHIP_RETRY_MIN`, up to `ASP_ONE_CHIP_MAX_RETRIES`). placement.txt records
   `one chip: yes chip N`. The chip's L3, memory controllers and PCIe are then the job's alone;
@@ -126,7 +126,7 @@ exits):
   against the limit, apart from the page cache (file), which is reclaimable; `memory.current`
   reaching the limit while staging the models only means the cache was trimmed.
 - `net`: `/proc/net/dev` per interface. Runs from 2026-12-22 live in a private network namespace
-  (`lib.sh enter_netns`; `placement.txt` says so), so `lo` is the job's IPC alone: HTTP between
+  (`enter_netns`, scripts/lib/netns.sh; `placement.txt` says so), so `lo` is the job's IPC alone: HTTP between
   runner, memory server, env server and vLLM, plus the sampler's two ~50 KB `/metrics` scrapes per
   second. Earlier runs read the node's `lo`, which on a shared node also carried other jobs (1 MB/s
   before this job had a server up, 2026-12-21); there is no per-process view of it.
@@ -138,7 +138,7 @@ The sampler costs about 0.4 % of one core.
 ## Nsight Systems (`ASP_NSYS=1`)
 
 ```bash
-ASP_NSYS=1 bash scripts/submit_slurm.sh shopping
+ASP_NSYS=1 bash scripts/slurm/submit.sh shopping
 python -m agent_state_profiler.analysis.gpu_transfers <run dir>
 ```
 
@@ -146,7 +146,7 @@ The vLLM server runs under `nsys profile`. Capture starts when the model servers
 ready and stops at teardown (vLLM's `/start_profile` / `/stop_profile` with
 `--profiler-config profiler=cuda`, nsys `--capture-range=cudaProfilerApi`), so model
 loading and compilation are not in the report. Options are documented at
-`nsys_prefix` in `scripts/lib.sh`: `ASP_NSYS_BIN` (2025.x or newer for CUDA 12.8),
+`nsys_prefix` in `scripts/lib/nsys.sh`: `ASP_NSYS_BIN` (2025.x or newer for CUDA 12.8),
 `ASP_NSYS_TARGETS` (`llm`, `llm embed`), `ASP_NSYS_MAX_ITERS`, `ASP_NSYS_GRAPH`
 (`graph` or `node`), `ASP_NSYS_WAIT_S`. Use it on short runs: the report grows with
 the run and nsys adds overhead to the profiled server.

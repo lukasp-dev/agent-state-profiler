@@ -2,14 +2,16 @@
 
     Agent framework --(execution & state events)--> Adapter --(object requests & hints)--> OS
 
-The adapter keeps the Action-State graph (actions, states, edges, state relations) with the
-same schema as state_graph.json, gives every state a handle and a hint word, and
-sends object requests (create / update hints / release) to a backend that stands in for
-the kernel interface:
+The Action-State graph has actions (LLM calls, memory operations, environment steps) and
+states (units of data at API boundaries), joined by create / read / update / delete edges.
+The adapter keeps that graph (actions, states, edges, state relations) with the same schema
+as state_graph.json, gives every state a handle and a hint word (the integer the OS gets
+about the state), and sends object requests (create / update hints / release) to a backend
+that stands in for the kernel interface:
 
   model.py    StateObject, Action, Edge, Relation (the graph's nodes and edges)
   hints.py    hint vocabulary, the online hint policy (what can be known at run time, no
-              future), and the bit encoding of a hint word (FULL: 17 bits per state / PTE3: 3 bits per page)
+              future), and the bit encoding of a hint word (FULL: 16 bits per state / PTE3: 3 bits per page)
   backend.py  OS-side interface. LogBackend writes the request stream (what a kernel module
               would receive); ShmBackend keeps every state as a process-decoupled shared-memory
               object (survives the process that created it) and maps hints onto madvise
@@ -29,4 +31,6 @@ Offline the adapter is fed by the profiler's events; in a real deployment the fr
 objects in the kernel) is not built yet: the backends are user-space stand-ins with the
 same interface.
 """
-from agent_state_profiler.adapter.core import Adapter  # noqa: F401
+from agent_state_profiler.adapter.core import Adapter
+
+__all__ = ['Adapter']

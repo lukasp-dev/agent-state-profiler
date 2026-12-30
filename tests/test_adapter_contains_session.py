@@ -5,6 +5,7 @@ from agent_state_profiler.adapter.live import apply
 
 
 def ev(kind, **kw):
+    """A slimmed trace event (live.slim's format); t defaults to 0."""
     return dict(kind=kind, t=kw.pop('t', 0), **kw)
 
 

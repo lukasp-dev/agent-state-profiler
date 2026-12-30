@@ -44,7 +44,7 @@ class _ThreadHW:
         from agent_state_profiler.monitor import hwcounters as hc
         if _ThreadHW.EVENTS is None:
             _ThreadHW.EVENTS = [e for e in hc.EVENTS if e[2] in ('cycles', 'instructions', 'cache_misses')]
-        self.t = hc._Thread(0, _ThreadHW.EVENTS)
+        self.t = hc.ThreadCounterGroup(0, _ThreadHW.EVENTS)
         self.names = [e[2] for e in _ThreadHW.EVENTS]
 
     def read(self):

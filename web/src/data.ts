@@ -1,4 +1,4 @@
-// Site data written by `python -m agent_state_profiler.analysis.site`: site.json plus files
+// Site data written by `python -m agent_state_profiler.views.site`: site.json plus files
 // under site-data/. When the site is encrypted, every file is gzip + AES-256-GCM (12-byte IV
 // prefix) under a key derived from the password with PBKDF2-SHA256 (salt and iteration count
 // in site.json); the browser decrypts with WebCrypto. A static host cannot check a password,
@@ -9,6 +9,7 @@ export const DATA = 'site-data/'
 export interface SiteConfig {
   encrypted: boolean
   runs: string
+  hidden?: string        // hidden.json: runs off the site (missing before 2026-12-29)
   salt?: string
   iterations?: number
   check?: string
@@ -50,6 +51,8 @@ export interface Run {
   date: string
   time: string
   workload: string
+  model?: string | null            // missing in runs.json written before 2026-12-29
+  memory_systems?: string[]        // baseline names, e.g. ['Mem0']
   label: string
   job: string | null
   host: string | null
@@ -64,6 +67,7 @@ export interface Run {
   hardware: Hardware | null
   views: string[]
   files: Record<string, string>
+  hidden?: string                  // why the run is off the site (hidden.json records only)
 }
 
 const b64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0))
@@ -130,4 +134,12 @@ export class SiteData {
 
   async text(path: string) { return new TextDecoder().decode(await this.bytes(path)) }
   async runs(): Promise<Run[]> { return JSON.parse(await this.text(this.cfg.runs)) }
+  /** Runs off the site (test runs, hidden from the Manage page), as Run records without views. */
+  async hiddenRuns(): Promise<Run[]> {
+    if (!this.cfg.hidden) return []
+    const recs: Partial<Run>[] = JSON.parse(await this.text(this.cfg.hidden))
+    return recs.map((r) => ({ steps: [], views: [], files: {}, status: 'hidden', states: null, actions: null,
+      os_requests: null, labeler: null, gpu_check: null, memory: null, hardware: null, host: null, job: null,
+      label: '', ...r } as Run))
+  }
 }

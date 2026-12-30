@@ -1,4 +1,5 @@
 """Trace hooks for MemoryArena's memory server, for every memory backend it serves.
+The state accesses they record are in states/memory.py (through state_access.py).
 
 Installed by `agent_state_profiler.workloads.memoryarena.services memory`. A backend is hooked when the server
 first constructs it (server._construct_backend), so only backends in use are imported;
@@ -29,6 +30,15 @@ HippoRAG v2 (vendored)        hipporag.index, hipporag.openie (NER + triple extr
                               hipporag.embed_store.insert, hipporag.graph.{augment,synonymy,save},
                               hipporag.retrieve, hipporag.retrieve.{prepare,query_embed,fact_scores,
                               rerank,graph_search,ppr,dense}
+MemoRAG (MemoryArena's copy)  memorag.memorize (rebuild the global memory and the retrieval index
+                              from everything added so far), memorag.mem_model.memorize (the LLM
+                              pass that writes the global memory), memorag.retriever.add /
+                              .search (dense index over 2048-token chunks), memorag.retrieve
+                              (memory-guided retrieval: memorag.mem_model.recall / rewrite turn
+                              the query into clues from the memory, then search), memorag.answer
+                              States: memorag.memory (the global memory text, UPDATE on every
+                              memorize), memorag.chunk (one retrieval chunk; READ when a search
+                              returns it)
 """
 import functools
 import importlib
@@ -188,11 +198,36 @@ def _letta():
     observe(AgentManager, 'list_passages', 'letta.passage.list', light=True, around=st.around_letta_list_passages)
 
 
+def _hipporag_entities_as_strings(openie_cls):
+    """HippoRAG's NER parser falls back to ast.literal_eval, which reads a model's `"A", "B", ...`
+    as the Python Ellipsis; triple_extraction then json.dumps the entity list and the whole
+    memory add fails (TypeError, job 17854494). Keep only the string entities, and record what
+    was dropped. A plain wrapper, as for MemoRAG: port.patch, which owns this parser, stays as
+    the paper ships it."""
+    if getattr(openie_cls.ner, '_asp_str_entities', False):
+        return
+    original = openie_cls.ner
+
+    @functools.wraps(original)
+    def ner(self, chunk_key, passage, *args, **kwargs):
+        out = original(self, chunk_key, passage, *args, **kwargs)
+        entities = getattr(out, 'unique_entities', None)
+        if entities and not all(isinstance(e, str) for e in entities):
+            kept = [e for e in entities if isinstance(e, str)]
+            event('hipporag_ner_dropped', chunk=chunk_key,
+                  dropped=[repr(e) for e in entities if not isinstance(e, str)])
+            out.unique_entities = kept
+        return out
+    ner._asp_str_entities = True
+    openie_cls.ner = ner
+
+
 def _hipporag():
     importlib.import_module('memory_systems.hipporag')
     from hipporag.HippoRAG import HippoRAG
     from hipporag.embedding_store import EmbeddingStore
     from hipporag.information_extraction.openie_openai import OpenIE
+    _hipporag_entities_as_strings(OpenIE)
     observe(HippoRAG, 'index', 'hipporag.index', light=True,
             around=st.combine(_hipporag_index_around, st.around_hipporag_index))
     for meth, op in (('augment_graph', 'hipporag.graph.augment'),
@@ -209,7 +244,104 @@ def _hipporag():
     observe(EmbeddingStore, 'insert_strings', 'hipporag.embed_store.insert', light=True)
 
 
-INTERNALS = {'letta': _letta, 'hipporag': _hipporag}
+def _memorag_embeddings_to_embed_server(ret_mod):
+    """MemoRAG gets one OpenAI client for its LLM and its embeddings, but the run serves them on
+    two ports: every DenseRetriever built after this points at the embedding server
+    (ASP_EMBED_PORT). A plain wrapper, not observe(): the server's generic hook already wraps
+    MemoRAGMemorySystem.__init__, and observe() wraps a method only once."""
+    cls = ret_mod.DenseRetriever
+    if getattr(cls.__init__, '_asp_embed_port', False):
+        return
+    original_init = cls.__init__
+
+    @functools.wraps(original_init)
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        port = os.environ.get('ASP_EMBED_PORT')
+        if port:
+            from openai import OpenAI
+            endpoint = f'http://127.0.0.1:{port}/v1'
+            self.api_client = OpenAI(base_url=endpoint, api_key=os.environ.get('OPENAI_API_KEY') or 'local-placeholder')
+            event('memorag_embedding_endpoint', endpoint=endpoint, model=getattr(self, 'name', None))
+    init._asp_embed_port = True
+    cls.__init__ = init
+
+
+def _memorag_context_budget():
+    """Tokens of memory MemoRAG may put in one prompt: the server's context length minus the
+    answer (ASP_MEMORY_MAX_TOKENS, the floor every memory-server call gets) and 4096 for the
+    instruction and query. ASP_MEMORAG_MAX_CONTEXT_TOKENS overrides; 0 or no ASP_MAX_MODEL_LEN
+    means no limit."""
+    explicit = os.environ.get('ASP_MEMORAG_MAX_CONTEXT_TOKENS')
+    if explicit is not None:
+        return int(explicit)
+    model_len = int(os.environ.get('ASP_MAX_MODEL_LEN') or 0)
+    if not model_len:
+        return 0
+    answer = max(int(os.environ.get('ASP_MEMORY_MAX_TOKENS') or 0), 256)
+    return max(model_len - answer - 4096, 1024)
+
+
+def _memorag_keep_recent_memory(core_mod):
+    """MemoRAG (MemoryArena's API port) puts its whole memory, every stored chunk, in each
+    recall/rewrite prompt; the original compresses it with a long-context memory model, the port
+    has none. Once the memory outgrows the server (AMA-Bench serves 32000 tokens: 23809-token
+    prompt + 8192 answer, HTTP 400, job 17854492) every question fails. Keep the most recent
+    tokens that fit, as BEAM's prune_from_tail does, and record each cut as an event.
+    Installed before observe() wraps Memory.memorize, so the trace still sees the call."""
+    cls = core_mod.Memory
+    if getattr(cls.memorize, '_asp_keep_recent', False):
+        return
+    budget = _memorag_context_budget()
+    if not budget:
+        return
+    original = cls.memorize
+    tokenizer = None
+    try:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(os.environ['ASP_LLM_MODEL'])
+    except Exception:  # no tokenizer: 3 characters per token, on the safe side for English
+        pass
+
+    @functools.wraps(original)
+    def memorize(self, context, *args, **kwargs):
+        if isinstance(context, str) and context:
+            if tokenizer is not None:
+                ids = tokenizer(context, add_special_tokens=False)['input_ids']
+                if len(ids) > budget:
+                    kept = tokenizer.decode(ids[-budget:])
+                    event('memorag_memory_truncated', tokens=len(ids), kept_tokens=budget)
+                    context = kept
+            elif len(context) > 3 * budget:
+                event('memorag_memory_truncated', chars=len(context), kept_chars=3 * budget)
+                context = context[-3 * budget:]
+        return original(self, context, *args, **kwargs)
+    memorize._asp_keep_recent = True
+    cls.memorize = memorize
+    event('memorag_memory_budget', tokens=budget, tokenizer=tokenizer is not None)
+
+
+def _memorag():
+    importlib.import_module('memory_systems.memorag')
+    core_mod = importlib.import_module('memory_systems.MemoRAG.memorag.memorag')
+    ret_mod = importlib.import_module('memory_systems.MemoRAG.memorag.retrieval')
+    _memorag_embeddings_to_embed_server(ret_mod)
+    _memorag_keep_recent_memory(core_mod)
+    observe(core_mod.MemoRAG, 'memorize', 'memorag.memorize', light=True, around=st.around_memorag_memorize)
+    for cls_name, meth, op in (('Memory', 'memorize', 'memorag.mem_model.memorize'),
+                               ('Memory', 'recall', 'memorag.mem_model.recall'),
+                               ('Memory', 'rewrite', 'memorag.mem_model.rewrite'),
+                               ('MemoRAG', 'retrieve', 'memorag.retrieve'),
+                               ('MemoRAG', '__call__', 'memorag.answer')):
+        cls = getattr(core_mod, cls_name, None)
+        if cls is not None and meth in vars(cls):
+            observe(cls, meth, op, light=True)
+    observe(ret_mod.DenseRetriever, 'add', 'memorag.retriever.add', light=True)
+    observe(ret_mod.DenseRetriever, 'search', 'memorag.retriever.search', light=True,
+            around=st.around_memorag_search)
+
+
+INTERNALS = {'letta': _letta, 'hipporag': _hipporag, 'memorag': _memorag}
 _hooked = set()
 
 
@@ -228,7 +360,6 @@ def hook_backend(spec):
 
 def install(server):
     """Call after `import server`, before uvicorn.run."""
-    import os
     done = []
     for name, fn in (('embeddings', _embeddings), ('mem0-internals', _mem0)):
         _try(fn, done, name)

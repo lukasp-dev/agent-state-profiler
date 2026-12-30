@@ -27,7 +27,7 @@ class FakeLLM:
         cont = (kw.get('extra_body') or {}).get('continue_final_message')
         if cont:
             last = kw['messages'][-1]
-            done = 0 if last['content'] == FORCE_TEXT else len(last['content'].split())
+            done = len(last['content'].split())
             toks = [('answer' if not kw.get('stream') else 'content', f'a{i}') for i in range(done, self.answer_len)]
         else:
             toks = [('reasoning', f'r{i}') for i in range(self.think_len)] + \
@@ -83,7 +83,10 @@ def test_stream_forced_close():
     assert c2['extra_body']['add_generation_prompt'] is False
     assert c2['extra_body']['chat_template_kwargs'] == {'enable_thinking': True}
     last = c2['messages'][-1]
-    assert last['role'] == 'assistant' and last['content'] == FORCE_TEXT and len(last['reasoning_content'].split()) == 1000
+    assert last['role'] == 'assistant' and last['content'] == ''
+    assert last['reasoning'] == last['reasoning_content'] and last['reasoning'].endswith(FORCE_TEXT)
+    assert last['reasoning'].split()[:1000] == [f'r{i}' for i in range(1000)]
+    assert c2['extra_body']['min_tokens'] >= 1
     assert len(llm.calls[0]['messages']) == 1          # caller's list not mutated
     assert content == [f'a{i}' for i in range(7)]       # FORCE_TEXT not returned
     assert fin == ['stop'] and usage.completion_tokens == 1007 and usage.prompt_tokens == 20
@@ -109,6 +112,40 @@ def test_nonstream_forced_close():
     assert r.choices[0].message.content.split() == [f'a{i}' for i in range(7)]
     assert len(r.choices[0].message.reasoning.split()) == 1000
     assert r.choices[0].finish_reason == 'stop' and r.usage.completion_tokens == 1007
+
+
+def test_thinking_that_ends_without_an_answer():
+    for stream in (True, False):
+        class LLM(FakeLLM):
+            def __call__(self, **k):
+                self.answer_len = 3 if (k.get('extra_body') or {}).get('continue_final_message') else 0
+                return super().__call__(**k)
+        llm = LLM(50, 0)
+        out = ThinkBudget(llm, 1000).create(kw(stream))
+        content = consume(out)[0] if stream else out.choices[0].message.content.split()
+        assert len(llm.calls) == 2 and content == ['a0', 'a1', 'a2']
+        assert FORCE_TEXT not in llm.calls[1]['messages'][-1]['reasoning']
+
+
+def test_vllm_puts_the_thinking_into_call_2s_prompt():
+    """The real parser + the model's own template: call 2 = call 1's prompt + thinking + </think>."""
+    import pytest
+    model = os.environ.get('ASP_TEST_MODEL', '')
+    if not os.path.isdir(model):
+        pytest.skip('ASP_TEST_MODEL: a Qwen3.x model directory')
+    from transformers import AutoTokenizer
+    from vllm.entrypoints.chat_utils import _parse_chat_message_content
+    tok = AutoTokenizer.from_pretrained(model)
+    tracker = NS(create_parser=lambda **k: NS(mm_placeholder_storage=lambda: {}))     # text only: no images to track
+
+    def render(messages, **k):
+        parsed = [p for m in messages for p in _parse_chat_message_content(m, tracker, 'string', False)]
+        return tok.apply_chat_template(parsed, tokenize=False, enable_thinking=True, **k)
+    llm = FakeLLM(3000, 7)
+    ThinkBudget(llm, 1000).create(kw(False))
+    one = render(llm.calls[0]['messages'], add_generation_prompt=True)
+    two = render(llm.calls[1]['messages'], continue_final_message=True)
+    assert two.startswith(one + 'r0 r1 r2 ') and two.rstrip().endswith('r999\n\n' + FORCE_TEXT + '\n</think>')
 
 
 def test_nonstream_no_truncation():
