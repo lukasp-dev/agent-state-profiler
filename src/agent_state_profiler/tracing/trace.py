@@ -1,310 +1,270 @@
-"""Small append-only observer; events are observations, graph mapping is separate."""
-import os, json, time, threading, itertools, functools, inspect, contextvars
-from pathlib import Path
-from agent_state_profiler.paths import out_dir
-from agent_state_profiler.monitor import progress
-OUT=out_dir()
-SESSION=os.environ.get('ASP_SESSION_ID','session')
-_counter=itertools.count(1)
-_lock=threading.Lock()
-# Innermost traced action of the current thread/task. A ContextVar (not threading.local)
-# so it follows a request into Starlette's thread pool and asyncio tasks.
-_action=contextvars.ContextVar('asp_action',default=None)
-# Action of another process that this one is serving (from the X-ASP-Action header).
-_remote=contextvars.ContextVar('asp_remote_action',default=None)
-HEADER='X-ASP-Action'
+"""The in-process observer: wrap methods so every call becomes an action in the trace.
 
-def safe(value):
-    if value is None or isinstance(value,(str,int,float,bool)):return value
-    if isinstance(value,dict):return {str(k):safe(v) for k,v in value.items()}
-    if isinstance(value,(list,tuple)):return [safe(v) for v in value]
-    if hasattr(value,'model_dump'):return safe(value.model_dump())
-    return repr(value)
+Runs inside every traced process. The workload entry points import it and wrap the methods
+they care about (workloads/memoryarena/services.py and webshop_lite.py, the runners under
+workloads/, tracing/memory_hooks.py for the memory backends):
 
-# writes slower than this (trace events, log records) are recorded as *_write_slow events
-SLOW_WRITE_NS=int(float(os.environ.get('ASP_SLOW_WRITE_MS','50'))*1e6)
+    from agent_state_profiler.tracing.trace import observe, install_llm_observer
+    observe(MemoryClient, '_post', 'memory.http', around=state_access.around_runner_memory_post)
+    install_llm_observer()      # every OpenAI-SDK chat call -> 'LLM.chat.completions.create'
 
-def _watch_log_writes():
-    """Log records go to files the job redirects (memory-server.log, runner.log): a record whose
-    write blocks for SLOW_WRITE_NS or more becomes a log_write_slow event with its duration."""
-    import logging
-    old=logging.StreamHandler.emit
-    if getattr(old,'_asp',False):return
-    @functools.wraps(old)
-    def emit(self,rec):
-        t0=time.monotonic_ns()
-        try:return old(self,rec)
-        finally:
-            dt=time.monotonic_ns()-t0
-            if dt>=SLOW_WRITE_NS:
-                try:event('log_write_slow',start_mono_ns=t0,duration_ns=dt,logger=rec.name,
-                          stream=getattr(getattr(self,'stream',None),'name',None))
-                except Exception:pass
-    emit._asp=True
-    logging.StreamHandler.emit=emit
+Each call of a wrapped method writes (events.py, into trace-<pid>.jsonl):
+  action_start  action_id ('A<pid>_<n>'), parent_action_id (innermost traced action of this
+                thread / task), operation, args, kwargs, context (episode step / turn and
+                the runner's retained objects, see episode_locals), external_before, and
+                remote_parent_action_id (a root action of a server request, from the
+                caller's X-ASP-Action header) or logical_call (a ThinkBudget part)
+  action_end    action_id, result, context, the action's thread counters
+                (action_counters.py) and whatever the `around` hook returns
+  action_error  action_id, error, thread counters
 
-# One logical LLM call made of several requests (llm_options.ThinkBudget: thinking capped, then
-# a continuation): {'id', 'part', ...}. The observer records it on each request's action_start
-# and state_access merges the parts into one prompt / completion state.
-LOGICAL_CALL=contextvars.ContextVar('asp_logical_call',default=None)
+Events are observations; mapping them to a graph is left to the analysis code. The pieces:
+  events.py          writing events (event, add_listener)
+  action_context.py  the current action, remote parent and logical LLM call (ContextVars)
+  streams.py         streamed LLM responses: the action ends when the stream does
+  cross_process.py   X-ASP-Action propagation over HTTP, RemoteActionMiddleware
+  llm_metrics.py     vLLM counters around each LLM call
+  state_access.py    which state an action creates / reads / updates / deletes
+"""
+import functools
+import itertools
+import os
+import sys
 
-from agent_state_profiler.tracing import action_counters as _ac
+from agent_state_profiler.tracing import action_counters
+from agent_state_profiler.tracing.action_context import (  # noqa: F401  (re-exported)
+    ACTION_HEADER as HEADER, CURRENT_ACTION, LOGICAL_CALL, REMOTE_ACTION, current_action)
+from agent_state_profiler.tracing.cross_process import (  # noqa: F401  (re-exported)
+    RemoteActionMiddleware, install_http_propagation)
+from agent_state_profiler.tracing.events import (  # noqa: F401  (re-exported)
+    OUT, SESSION, add_listener, event, safe, watch_log_writes)
+from agent_state_profiler.tracing.llm_metrics import vllm_delta_around
+from agent_state_profiler.tracing.streams import ObservedStream, is_stream
 
-_listeners=[]
-def add_listener(fn):
-    """fn(record) is called for every event, after it is written (adapter/live.py)."""
-    _listeners.append(fn)
+_action_numbers = itertools.count(1)
 
-def event(kind,**data):
-    # time_ns: wall clock (cross-host). mono_ns: CLOCK_MONOTONIC, the clock nsys and the
-    # resource sampler use; compare intervals and align with other sources on this one.
-    record={'kind':kind,'time_ns':time.time_ns(),'mono_ns':time.monotonic_ns(),'pid':os.getpid(),'thread_id':threading.get_ident(),'session_id':SESSION,**safe(data)}
-    line=json.dumps(record,ensure_ascii=False)+'\n'
-    with _lock:
-        t0=time.monotonic_ns()
-        with (OUT/f'trace-{os.getpid()}.jsonl').open('a') as f:f.write(line)
-        dt=time.monotonic_ns()-t0
-        if dt>=SLOW_WRITE_NS:
-            # the profiler's own write blocked this process (filesystem stall): record it
-            with (OUT/f'trace-{os.getpid()}.jsonl').open('a') as f:
-                f.write(json.dumps({'kind':'trace_write_slow','time_ns':time.time_ns(),'mono_ns':time.monotonic_ns(),'pid':os.getpid(),
-                                    'thread_id':threading.get_ident(),'session_id':SESSION,'start_mono_ns':t0,'duration_ns':dt,
-                                    'bytes':len(line),'path':str(OUT)})+'\n')
-    progress.on_event(record)
-    for fn in _listeners:
-        try:fn(record)
-        except Exception:pass
+SHORT_STRING_CHARS = 80           # light observation keeps strings up to this long (names, ids)
+EPISODE_FUNCTION = 'run_episode'  # the benchmark function whose locals tag each action
+EPISODE_OBJECTS = ['conversation', 'turns', 'observation', 'input_messages']
+RETAINED_ENV_ATTRIBUTES = ['completed_steps', 'purchased_asins', 'purchased_prices',
+                           'current_total_expense', 'agent_outputs']
 
+
+# ------------------------------------------------------------------ what a call is about
 def episode_locals(frame):
+    """Episode step, turn and retained objects of the nearest `run_episode` frame up the stack.
+
+    MemoryArena's run_episode (and BEAM's runner, named after it on purpose) keeps the
+    conversation, the turn records and the current observation in local variables; each
+    action records their Python ids and values, so the shopping export can follow those
+    objects. Returns {} outside an episode.
+    """
     while frame:
-        if frame.f_code.co_name=='run_episode':
-            d=frame.f_locals
-            return {'episode_step':d.get('step_num'),'turn_idx':d.get('turn_idx'),
-                'objects':{k:{'python_id':id(d[k]),'value':safe(d[k])} for k in ['conversation','turns','observation','input_messages'] if k in d},
-                'observation_aliases': {k:[id(t['observation']) for t in seq if isinstance(t,dict) and isinstance(t.get('observation'),dict)] for k,seq in [('runner_turns',d.get('turns',[])),('agent_turns',d['agent'].turns if 'agent' in d else [])]},
-                'agent_turns':{'python_id':id(d['agent'].turns),'value':safe(d['agent'].turns)} if 'agent' in d else None}
-        frame=frame.f_back
+        if frame.f_code.co_name == EPISODE_FUNCTION:
+            return _episode_context(frame.f_locals)
+        frame = frame.f_back
     return {}
 
-def upstream_sessions(obj, args, result=None):
-    envs=getattr(obj,'env',None)
-    if not isinstance(envs,dict):return []
-    idx=args[0] if args else result
-    env=envs.get(idx)
-    if env is None:return []
-    sessions=getattr(getattr(env,'server',None),'user_sessions',{})
-    return [{'env_idx':idx,'upstream_session':str(key),'python_id':id(value),'value':safe(value)} for key,value in sessions.items()]
+
+def _episode_context(local_vars):
+    has_agent = 'agent' in local_vars
+    agent = local_vars['agent'] if has_agent else None
+    objects = {name: {'python_id': id(local_vars[name]), 'value': safe(local_vars[name])}
+               for name in EPISODE_OBJECTS if name in local_vars}
+    turn_lists = [('runner_turns', local_vars.get('turns', [])),
+                  ('agent_turns', agent.turns if has_agent else [])]
+    observation_aliases = {
+        name: [id(turn['observation']) for turn in turns
+               if isinstance(turn, dict) and isinstance(turn.get('observation'), dict)]
+        for name, turns in turn_lists}
+    agent_turns = {'python_id': id(agent.turns), 'value': safe(agent.turns)} if has_agent else None
+    return {'episode_step': local_vars.get('step_num'), 'turn_idx': local_vars.get('turn_idx'),
+            'objects': objects, 'observation_aliases': observation_aliases, 'agent_turns': agent_turns}
+
+
+def upstream_sessions(env_client, args, result=None):
+    """WebShop sessions behind a MemoryArena env client (include_self=True observations):
+    [{'env_idx', 'upstream_session', 'python_id', 'value'}, ...] of env_client.env[idx]."""
+    envs = getattr(env_client, 'env', None)
+    if not isinstance(envs, dict):
+        return []
+    env_idx = args[0] if args else result
+    env = envs.get(env_idx)
+    if env is None:
+        return []
+    sessions = getattr(getattr(env, 'server', None), 'user_sessions', {})
+    return [{'env_idx': env_idx, 'upstream_session': str(key), 'python_id': id(value), 'value': safe(value)}
+            for key, value in sessions.items()]
+
 
 def shape(value):
     """Size-only summary for light observation (no content)."""
-    if value is None or isinstance(value,(bool,int,float)):return value
-    if isinstance(value,str) and len(value)<=80:return value     # names, ids, labels
-    if isinstance(value,(str,bytes)):return {'type':type(value).__name__,'len':len(value)}
-    if isinstance(value,(list,tuple,set,dict)):return {'type':type(value).__name__,'len':len(value)}
-    return {'type':type(value).__name__}
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str) and len(value) <= SHORT_STRING_CHARS:
+        return value
+    if isinstance(value, (str, bytes)):
+        return {'type': type(value).__name__, 'len': len(value)}
+    if isinstance(value, (list, tuple, set, dict)):
+        return {'type': type(value).__name__, 'len': len(value)}
+    return {'type': type(value).__name__}
 
-def current_action():
-    return _action.get()
 
-def _is_stream(r):
-    return hasattr(r,'__iter__') and hasattr(r,'__next__') and not isinstance(r,(dict,list,tuple,str,bytes))
+def _retained_env_state(env_client):
+    return {name: {'python_id': id(getattr(env_client, name)), 'value': safe(getattr(env_client, name))}
+            for name in RETAINED_ENV_ATTRIBUTES if hasattr(env_client, name)}
 
-class _StreamEnd:
-    """Proxy for a streamed chat completion: collects the text and usage of the chunks and
-    calls done(summary) once, when the stream is exhausted, closed or dropped. summary looks
-    like a non-streamed completion (choices[0].message.content, usage)."""
-    def __init__(self,stream,done):
-        self._s,self._done,self._parts,self._usage,self._ended,self._finish=stream,done,[],None,False,None
-    def _collect(self,c):
-        try:
-            for ch in (getattr(c,'choices',None) or []):
-                t=getattr(getattr(ch,'delta',None),'content',None)
-                if t:self._parts.append(t)
-                if getattr(ch,'finish_reason',None):self._finish=ch.finish_reason
-            if getattr(c,'usage',None) is not None:self._usage=c.usage
-        except Exception:pass
-    def _end(self):
-        if self._ended:return
-        self._ended=True
-        from types import SimpleNamespace as NS
-        try:self._done(NS(choices=[NS(message=NS(content=''.join(self._parts)),finish_reason=self._finish)],usage=self._usage))
-        except Exception:pass
-    def __iter__(self):return self
-    def __next__(self):
-        try:c=next(self._s)
-        except StopIteration:
-            self._end();raise
-        except BaseException:
-            self._end();raise
-        self._collect(c);return c
-    def close(self):
-        try:
-            if hasattr(self._s,'close'):self._s.close()
-        finally:self._end()
-    def __enter__(self):return self
-    def __exit__(self,*exc):self.close();return False
-    def __del__(self):
-        try:self._end()
-        except Exception:pass
-    def __getattr__(self,k):return getattr(self._s,k)
 
-def observe(cls,name,label=None,include_self=False,around=None,light=False):
-    """Wrap cls.name so each call emits action_start/action_end.
-    around(self,args,kwargs) -> finish(result) -> dict: extra fields for action_end.
-    light=True records only the shape of args/result (for large library objects)."""
-    old=getattr(cls,name)
-    if getattr(old,'_asp_observed',False):return
-    @functools.wraps(old)
-    def wrapped(self,*args,**kwargs):
-        aid=f'A{os.getpid()}_{next(_counter)}'
-        context=episode_locals(inspect.currentframe().f_back)
-        parent=_action.get()
-        link={} if parent else {'remote_parent_action_id':_remote.get()}
-        rec_args,rec_kwargs=([shape(a) for a in args],{k:shape(v) for k,v in kwargs.items()}) if light else (args,kwargs)
-        lc=LOGICAL_CALL.get()
-        if lc:link=dict(link,logical_call={'id':lc['id'],'part':lc['part']})
-        event('action_start',action_id=aid,parent_action_id=parent,operation=label or f'{cls.__name__}.{name}',args=rec_args,kwargs=rec_kwargs,context=context,external_before=upstream_sessions(self,args) if include_self else [],**link)
-        token=_action.set(aid)
-        finish=None
-        if around:
-            try:finish=around(self,args,kwargs)
-            except Exception:finish=None
-        snap=_ac.begin()     # this thread's counters (action_counters.py), around the call only
-        try:
-            result=old(self,*args,**kwargs)
-            if kwargs.get('stream') and _is_stream(result):
-                # streaming call (e.g. vendored Mem0 / Letta): the call itself returns at once;
-                # end the action when the caller has consumed or closed the stream
-                def done(summary):
-                    extra=_ac.end(snap)     # thread_moved when consumed on another thread
-                    if finish:
-                        try:extra.update(finish(summary))
-                        except Exception as e:extra['around_error']=repr(e)
-                    event('action_end',action_id=aid,result={'stream':True,'content':summary.choices[0].message.content,
-                          'usage':(summary.usage.model_dump() if hasattr(summary.usage,'model_dump') else safe(summary.usage))},context={},**extra)
-                return _StreamEnd(result,done)
-            extra=_ac.end(snap)
+# ------------------------------------------------------------------------ around hooks
+def chain_arounds(arounds, error_key='around_errors'):
+    """One `around` hook that runs several; their action_end fields are merged.
+
+    A hook that fails to start is skipped; one whose finish fails adds repr(error) to the
+    list under error_key. Returns None (no finish) when no hook started.
+    """
+    arounds = [around for around in arounds if around]
+
+    def around(self, args, kwargs):
+        finishes = []
+        for each in arounds:
+            try:
+                finish = each(self, args, kwargs)
+            except Exception:
+                finish = None
             if finish:
-                try:extra.update(finish(result))
-                except Exception as e:extra['around_error']=repr(e)
-            if isinstance(result,dict) and isinstance(result.get('observation'),dict):
-                extra['observation_python_id']=id(result['observation'])
-            if include_self:
-                extra['external_after']=upstream_sessions(self,args,result)
-                extra['retained_owner_python_id']=id(self)
-                extra['retained']={k:{'python_id':id(getattr(self,k)),'value':safe(getattr(self,k))} for k in ['completed_steps','purchased_asins','purchased_prices','current_total_expense','agent_outputs'] if hasattr(self,k)}
-            event('action_end',action_id=aid,result=shape(result) if light else result,context=episode_locals(inspect.currentframe().f_back),**extra)
-            return result
-        except BaseException as e:
-            event('action_error',action_id=aid,error=type(e).__name__+': '+str(e),**_ac.end(snap));raise
-        finally:
-            _action.reset(token)
-    wrapped._asp_observed=True
-    setattr(cls,name,wrapped)
+                finishes.append(finish)
+        if not finishes:
+            return None
 
-# ------------------------------------------------------------ cross-process links
-def install_http_propagation():
-    """Send the current action id with every `requests` call (MemoryArena's memory and
-    environment clients), so the server's actions can name their caller."""
-    import requests
-    old=requests.Session.request
-    if getattr(old,'_asp',False):return
-    @functools.wraps(old)
-    def request(self,method,url,*args,**kwargs):
-        aid=_action.get()
-        if aid:
-            headers=dict(kwargs.get('headers') or {})
-            headers.setdefault(HEADER,aid)
-            kwargs['headers']=headers
-        return old(self,method,url,*args,**kwargs)
-    request._asp=True
-    requests.Session.request=request
-
-class RemoteActionMiddleware:
-    """ASGI middleware: X-ASP-Action -> remote parent of the request's root actions,
-    plus one http_request span per request (server-side time incl. JSON (de)serialization)."""
-    def __init__(self,app):self.app=app
-    async def __call__(self,scope,receive,send):
-        if scope.get('type')!='http':return await self.app(scope,receive,send)
-        remote=next((v.decode() for k,v in scope.get('headers',[]) if k.decode().lower()==HEADER.lower()),None)
-        token=_remote.set(remote)
-        sizes={'request_bytes':0,'response_bytes':0,'status':None}
-        async def recv():
-            m=await receive()
-            if m.get('type')=='http.request':sizes['request_bytes']+=len(m.get('body',b''))
-            return m
-        async def snd(m):
-            if m.get('type')=='http.response.start':sizes['status']=m.get('status')
-            elif m.get('type')=='http.response.body':sizes['response_bytes']+=len(m.get('body',b''))
-            await send(m)
-        t0=time.monotonic_ns()
-        try:await self.app(scope,recv,snd)
-        finally:
-            event('http_request',path=scope.get('path'),method=scope.get('method'),remote_parent_action_id=remote,
-                  start_mono_ns=t0,duration_ns=time.monotonic_ns()-t0,**sizes)
-            _remote.reset(token)
-
-# ---------------------------------------------------------------- LLM server side
-# Prometheus series whose change over one call is that call's server-side breakdown
-# (exact when it is the only request in flight; in_flight_at_start says whether it was).
-_VLLM_DELTA=['vllm:request_queue_time_seconds_sum','vllm:request_prefill_time_seconds_sum',
-    'vllm:request_decode_time_seconds_sum','vllm:request_inference_time_seconds_sum',
-    'vllm:time_to_first_token_seconds_sum','vllm:e2e_request_latency_seconds_sum',
-    'vllm:request_success_total','vllm:prompt_tokens_total','vllm:generation_tokens_total',
-    'vllm:prefix_cache_hits_total','vllm:prefix_cache_queries_total','vllm:num_preemptions_total',
-    'vllm:prompt_tokens_cached_total','vllm:prompt_tokens_recomputed_total']
-
-def _scrape(url):
-    import urllib.request
-    vals={}
-    with urllib.request.urlopen(url,timeout=2) as r:
-        for line in r.read().decode().splitlines():
-            if line.startswith('#') or ' ' not in line:continue
-            name,val=line.rsplit(' ',1)
-            base=name.split('{',1)[0]
-            try:vals[base]=vals.get(base,0.0)+float(val)
-            except ValueError:pass
-    return vals
-
-def _vllm_around(self,args,kwargs):
-    base=str(getattr(getattr(self,'_client',None),'base_url','') or '')
-    if os.environ.get('ASP_LLM_METRICS','1')=='0' or not base.startswith(('http://127.0.0.1','http://localhost')):return None
-    url=base.rstrip('/').removesuffix('/v1')+'/metrics'
-    try:before=_scrape(url)
-    except Exception:return None
-    def finish(result):
-        after=_scrape(url)
-        d={k.removeprefix('vllm:'):round(after.get(k,0)-before.get(k,0),6) for k in _VLLM_DELTA if k in after}
-        return {'vllm':{**d,'in_flight_at_start':before.get('vllm:num_requests_running',0)+before.get('vllm:num_requests_waiting',0),
-                        'kv_cache_usage_perc':after.get('vllm:kv_cache_usage_perc')}}
-    return finish
-
-def _chain(*arounds):
-    arounds=[a for a in arounds if a]
-    def around(self,args,kwargs):
-        fs=[]
-        for a in arounds:
-            try:f=a(self,args,kwargs)
-            except Exception:f=None
-            if f:fs.append(f)
-        if not fs:return None
-        def finish(result):
-            out={}
-            for f in fs:
-                try:out.update(f(result) or {})
-                except Exception as e:out.setdefault('around_errors',[]).append(repr(e))
-            return out
-        return finish
+        def finish_all(result):
+            fields = {}
+            for finish in finishes:
+                try:
+                    fields.update(finish(result) or {})
+                except Exception as e:
+                    fields.setdefault(error_key, []).append(repr(e))
+            return fields
+        return finish_all
     return around
 
+
+def _start_around(around, self, args, kwargs):
+    if not around:
+        return None
+    try:
+        return around(self, args, kwargs)
+    except Exception:
+        return None
+
+
+def _apply_finish(finish, result, fields):
+    if finish:
+        try:
+            fields.update(finish(result))
+        except Exception as e:
+            fields['around_error'] = repr(e)
+
+
+# ------------------------------------------------------------------------------ observe
+def observe(cls, name, label=None, include_self=False, around=None, light=False):
+    """Wrap cls.name so each call emits action_start / action_end (or action_error).
+
+    label         operation name (default '<class>.<method>')
+    around        around(self, args, kwargs) -> finish(result) -> dict of extra action_end
+                  fields; it runs inside the action (its own events get this action's id)
+    light         record only the shape of args / result (for large library objects)
+    include_self  self is a MemoryArena env client: record its WebShop sessions before and
+                  after, and its purchase tracking ('retained') at the end
+    A method is wrapped only once; later calls for the same method do nothing.
+    """
+    original = getattr(cls, name)
+    if getattr(original, '_asp_observed', False):
+        return
+    operation = label or f'{cls.__name__}.{name}'
+
+    @functools.wraps(original)
+    def wrapped(self, *args, **kwargs):
+        caller = sys._getframe(1)
+        action_id = f'A{os.getpid()}_{next(_action_numbers)}'
+        _emit_action_start(action_id, operation, self, args, kwargs, caller, include_self, light)
+        token = CURRENT_ACTION.set(action_id)
+        finish = _start_around(around, self, args, kwargs)
+        counters = action_counters.begin()     # this thread's counters, around the call only
+        try:
+            result = original(self, *args, **kwargs)
+            if kwargs.get('stream') and is_stream(result):
+                # A streamed call returns at once; the action ends when the caller has
+                # consumed or closed the stream (the agent, vendored Mem0 / Letta).
+                return ObservedStream(result, _stream_end_handler(action_id, counters, finish))
+            fields = action_counters.end(counters)
+            _apply_finish(finish, result, fields)
+            if isinstance(result, dict) and isinstance(result.get('observation'), dict):
+                fields['observation_python_id'] = id(result['observation'])
+            if include_self:
+                fields['external_after'] = upstream_sessions(self, args, result)
+                fields['retained_owner_python_id'] = id(self)
+                fields['retained'] = _retained_env_state(self)
+            event('action_end', action_id=action_id, result=shape(result) if light else result,
+                  context=episode_locals(caller), **fields)
+            return result
+        except BaseException as e:
+            event('action_error', action_id=action_id, error=type(e).__name__ + ': ' + str(e),
+                  **action_counters.end(counters))
+            raise
+        finally:
+            CURRENT_ACTION.reset(token)
+
+    wrapped._asp_observed = True
+    setattr(cls, name, wrapped)
+
+
+def _emit_action_start(action_id, operation, self, args, kwargs, caller, include_self, light):
+    context = episode_locals(caller)
+    parent = CURRENT_ACTION.get()
+    link = {} if parent else {'remote_parent_action_id': REMOTE_ACTION.get()}
+    logical_call = LOGICAL_CALL.get()
+    if logical_call:
+        link = dict(link, logical_call={'id': logical_call['id'], 'part': logical_call['part']})
+    if light:
+        recorded_args = [shape(arg) for arg in args]
+        recorded_kwargs = {key: shape(value) for key, value in kwargs.items()}
+    else:
+        recorded_args, recorded_kwargs = args, kwargs
+    event('action_start', action_id=action_id, parent_action_id=parent, operation=operation,
+          args=recorded_args, kwargs=recorded_kwargs, context=context,
+          external_before=upstream_sessions(self, args) if include_self else [], **link)
+
+
+def _stream_end_handler(action_id, counters, finish):
+    """done(summary) for ObservedStream: writes the action_end of a streamed call."""
+    def done(summary):
+        fields = action_counters.end(counters)     # thread_moved when consumed on another thread
+        _apply_finish(finish, summary, fields)
+        usage = summary.usage
+        usage = usage.model_dump() if hasattr(usage, 'model_dump') else safe(usage)
+        event('action_end', action_id=action_id,
+              result={'stream': True, 'content': summary.choices[0].message.content, 'usage': usage},
+              context={}, stream_timeline=getattr(summary, 'timeline', None), **fields)
+    return done
+
+
+# ------------------------------------------------------------------------- LLM calls
 def install_llm_observer(around=None):
-    """around: extra hook for this process's LLM calls (runners pass state_access.around_runner_llm)."""
+    """Trace every OpenAI-SDK chat call of this process as 'LLM.chat.completions.create',
+    with vLLM's counters around it, and send action ids with every HTTP request.
+    around: an extra hook for this process's LLM calls (runners pass
+    state_access.around_runner_llm)."""
     from openai.resources.chat.completions import Completions
     install_http_propagation()
-    observe(Completions,'create','LLM.chat.completions.create',around=_chain(_vllm_around,around))
+    observe(Completions, 'create', 'LLM.chat.completions.create',
+            around=chain_arounds([vllm_delta_around, around]))
 
-try:_watch_log_writes()
-except Exception:pass
+
+# ------------------------------------------------------------------- at import time
+try:
+    watch_log_writes()
+except Exception:
+    pass
 
 # Real-time adapter (adapter/live.py): forward this process's events when the daemon runs.
 if os.environ.get('ASP_ADAPTER_SOCKET'):

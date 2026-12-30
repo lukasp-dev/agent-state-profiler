@@ -2,6 +2,10 @@
 
     python -m agent_state_profiler.workloads.memoryarena.services memory --port 18000
     python -m agent_state_profiler.workloads.memoryarena.services env --port 18005
+
+Started by the job scripts (scripts/run/shopping.sh, physics.sh, ama_bench.sh, beam.sh) before
+the runner. The memory server's backend hooks are in tracing/memory_hooks.py; the env server
+records the shopping environment's state (tracing/states/environment.py).
 """
 import argparse
 import os

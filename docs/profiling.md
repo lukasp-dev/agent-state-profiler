@@ -69,7 +69,7 @@ physics run has one session per backend (`ASP_SESSION_ID=physics-<backend>`).
 | --- | --- |
 | runner | `agent.generate_action`, `agent.retain_turn`, `LLM.chat.completions.create`, `memory.http`, `environment.http` |
 | memory server, any backend | `memory.init.<backend>`, `memory.update.<backend>` (add_chunk), `memory.retrieval.<backend>` (wrap_user_prompt), `memory.footprint.<backend>`, `embedding.openai`, `LLM.chat.completions.create` |
-| Mem0 | `mem0.add` (state: ADD / UPDATE / DELETE counts), `mem0.search`, `mem0._add_to_vector_store`, `qdrant.<op>`, `embedding.local` |
+| Mem0 | `mem0.add` (state: ADD / UPDATE / DELETE counts), `mem0.search`, `mem0._add_to_vector_store`, `qdrant.<op>`, `mem0.embed` (Mem0's embedding function; `embedding.local` before 2026-12-21), `embedding.http` (its request to the embedding server; was `embedding.openai`) |
 | Letta / MemGPT | `letta.agent.step` (one turn), `letta.agent.inner_step` (one LLM round), `letta.agent.llm` (state: reply tokens, context window), `letta.tool`, `letta.summarize` (state: in-context messages and tokens before / after), `letta.passage.insert`, `letta.passage.list` |
 | HippoRAG | `hipporag.index` (state: graph nodes / edges and embedding counts before / after), `hipporag.openie`, `hipporag.embed_store.insert`, `hipporag.graph.{augment,synonymy,save}`, `hipporag.retrieve` and `hipporag.retrieve.{prepare,query_embed,fact_scores,rerank,graph_search,ppr,dense}` |
 | env server, WebShop | `webshop.reset`, `webshop.step`, `webshop.runtime.<op>` |
@@ -78,12 +78,17 @@ Memory-server hooks are installed when the server first constructs a backend
 (`memory_hooks.py`), so only backends in use are imported. Backends listed in
 `ASP_MEMORY_PREIMPORT` are imported before the server binds its port (HippoRAG starts a
 `multiprocessing.Manager` at import, which must not inherit the listen socket);
-`run_physics.sh` sets it to `$BACKENDS`.
+`run/physics.sh` sets it to `$BACKENDS`.
 
 ## Resource samples (`resources.jsonl`)
 
-One `res_meta` record, then `res_sample` records with cumulative counters. Diff two
-samples per pid (a process's counters vanish when it exits):
+One `res_meta` record, then `res_sample` records with cumulative counters. `res_meta.capacity`
+(runs from 2026-12-22) holds the machine's static limits: each GPU's name, memory total, power
+cap, max clocks and NUMA node; the node's and the job's CPU counts; RAM, swap and the cgroup's
+memory and CPU limits. `analysis/hardware.py` reads them (and, for older runs, `gpu-info.txt`,
+`placement.txt`, the first sample and the vLLM logs) so every view can say what a percentage
+or a GB figure is a share of. Diff two samples per pid (a process's counters vanish when it
+exits):
 
 - `procs.<pid>`: `group` (llm, embed, runner, memory, env, webshop, java, job), `rss`, `pss`,
   `pss_anon`, `pss_file`, `swap`, `hwm`, `minflt`, `majflt`, `utime`, `stime` (ticks),
@@ -93,7 +98,38 @@ samples per pid (a process's counters vanish when it exits):
   allocation stalls, compaction, THP.
 - `cgroup`: the job's memory cgroup: `current`, `max`, `peak`, `memory.stat` subset,
   `memory.events`, PSI totals if present.
-- `net`: `/proc/net/dev` per interface (`lo` is the job's IPC).
+- One chip (`ASP_ONE_CHIP=1` on slurm/submit.sh): 4 GPUs + 32 cores with `--gres-flags=enforce-binding`,
+  half an H200 node. `require_one_chip` (scripts/lib/placement.sh, with scripts/slurm/one_chip.py) checks at start-up that the
+  GPUs and all 32 cores of one chip are the job's; otherwise it requeues the job (eligible again
+  after `ASP_ONE_CHIP_RETRY_MIN`, up to `ASP_ONE_CHIP_MAX_RETRIES`). placement.txt records
+  `one chip: yes chip N`. The chip's L3, memory controllers and PCIe are then the job's alone;
+  power, cooling, NVMe and Lustre stay shared, so the shared-node marks below still apply.
+- Who was working (resource view tiles, timeline lanes; analysis/memory_split.py for the run
+  list): the episodes' wall time split into the agent's own LLM calls, the memory system (the
+  runner's memory.* calls, with what the memory service did meanwhile: its LLM calls, embedding
+  calls, store writes, its Python) and the environment. The backend name comes from the memory
+  service's root operations memory.update.<backend> / memory.retrieval.<backend>, so mem0, letta,
+  hipporag and the store/vector baselines get the same numbers; the site's Summary tab lists every
+  run of the workload side by side. GPU and vLLM charts carry LLM-caller bands (blue agent,
+  orange memory system; overlay toggle). In the 2026-12-22 shopping run mem0's LLM calls took
+  53% of the episode time, the agent's own 46%.
+- Shared-node marks: when the job had fewer cores than the node (so other jobs could run beside
+  it), the resource view tags each chart that they can reach: *node-wide: others included* for
+  counters that sum the whole node (`/proc/net/dev`, `/proc/meminfo`, `/proc/vmstat`), *shared
+  hardware* for our own counters whose hardware is shared (L3 and memory controllers per chip,
+  PCIe, the chassis' power and cooling, the storage paths): IPC, LLC and dTLB misses, GPU clocks,
+  power, temperature, utilization and token rates, storage I/O, major faults, reclaim, sampler
+  cost; and the actions table notes that durations can be lengthened. Unmarked charts are decided
+  by the job alone: CPU time on its cpuset cores, involuntary switches, RSS, cgroup memory, GPU
+  memory, KV cache, request and action counts. Exclusive runs (`ASP_EXCLUSIVE=1`) carry no marks.
+- `cgroup.stat` anon / file / kernel: the Job memory tile shows what the processes hold (anon)
+  against the limit, apart from the page cache (file), which is reclaimable; `memory.current`
+  reaching the limit while staging the models only means the cache was trimmed.
+- `net`: `/proc/net/dev` per interface. Runs from 2026-12-22 live in a private network namespace
+  (`enter_netns`, scripts/lib/netns.sh; `placement.txt` says so), so `lo` is the job's IPC alone: HTTP between
+  runner, memory server, env server and vLLM, plus the sampler's two ~50 KB `/metrics` scrapes per
+  second. Earlier runs read the node's `lo`, which on a shared node also carried other jobs (1 MB/s
+  before this job had a server up, 2026-12-21); there is no per-process view of it.
 - `gpu`: NVML per device: utilisation, memory, PCIe rx / tx, power, SM clock, memory per process.
 - `vllm`: running / waiting requests, KV-cache use, token and timing counters of both servers.
 
@@ -102,7 +138,7 @@ The sampler costs about 0.4 % of one core.
 ## Nsight Systems (`ASP_NSYS=1`)
 
 ```bash
-ASP_NSYS=1 bash scripts/submit_slurm.sh shopping
+ASP_NSYS=1 bash scripts/slurm/submit.sh shopping
 python -m agent_state_profiler.analysis.gpu_transfers <run dir>
 ```
 
@@ -110,7 +146,7 @@ The vLLM server runs under `nsys profile`. Capture starts when the model servers
 ready and stops at teardown (vLLM's `/start_profile` / `/stop_profile` with
 `--profiler-config profiler=cuda`, nsys `--capture-range=cudaProfilerApi`), so model
 loading and compilation are not in the report. Options are documented at
-`nsys_prefix` in `scripts/lib.sh`: `ASP_NSYS_BIN` (2025.x or newer for CUDA 12.8),
+`nsys_prefix` in `scripts/lib/nsys.sh`: `ASP_NSYS_BIN` (2025.x or newer for CUDA 12.8),
 `ASP_NSYS_TARGETS` (`llm`, `llm embed`), `ASP_NSYS_MAX_ITERS`, `ASP_NSYS_GRAPH`
 (`graph` or `node`), `ASP_NSYS_WAIT_S`. Use it on short runs: the report grows with
 the run and nsys adds overhead to the profiled server.

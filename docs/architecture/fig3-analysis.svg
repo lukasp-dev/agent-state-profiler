@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="620" viewBox="0 0 1400 620" font-family="Inter, Noto Sans, Noto Sans CJK KR, sans-serif"><defs><marker id="ah" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8a8a8a"/></marker></defs><rect width="100%" height="100%" fill="#ffffff"/><text x="24" y="34" font-size="20" font-weight="700" fill="#1d1d1f">Figure 3. From raw data to analysis to the places it is read</text><rect x="24" y="60" width="330" height="540" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="36" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">Raw data left in the run directory</text>
+<rect x="44" y="100" width="290" height="120" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="125" font-size="15" font-weight="700" fill="#1d1d1f">trace-&lt;pid&gt;.jsonl</text>
+<text x="56" y="145.75" font-size="12.5" fill="#6b6b6b">action spans (op, parent, start/end, kwargs, vLLM counters)</text>
+<text x="56" y="164.5" font-size="12.5" fill="#6b6b6b">state_access · state_derive</text>
+<text x="56" y="183.25" font-size="12.5" fill="#6b6b6b">episode_start/end, session bounds</text>
+<text x="56" y="202.0" font-size="12.5" fill="#6b6b6b">state_content-&lt;pid&gt;.jsonl: text for labeling</text>
+<rect x="44" y="250" width="290" height="96" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="275" font-size="15" font-weight="700" fill="#1d1d1f">resources.jsonl</text>
+<text x="56" y="295.75" font-size="12.5" fill="#6b6b6b">1 s samples, cumulative counters (intervals = differences)</text>
+<text x="56" y="314.5" font-size="12.5" fill="#6b6b6b">procs · hw · cgroup · gpu · vllm · net · vmstat</text>
+<rect x="44" y="376" width="290" height="86" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="401" font-size="15" font-weight="700" fill="#1d1d1f">adapter_graph.json · adapter_stats.json</text>
+<text x="56" y="421.75" font-size="12.5" fill="#6b6b6b">the live graph, hint words, label delays</text>
+<text x="56" y="440.5" font-size="12.5" fill="#6b6b6b">adapter time per event, request stream size</text>
+<rect x="44" y="492" width="290" height="86" rx="8" fill="#f5f0e1" stroke="#d28e05" stroke-width="1.6"/>
+<text x="56" y="517" font-size="15" font-weight="700" fill="#1d1d1f">results/ · run_manifest · placement</text>
+<text x="56" y="537.75" font-size="12.5" fill="#6b6b6b">MemoryArena scoring (per-step correctness)</text>
+<text x="56" y="556.5" font-size="12.5" fill="#6b6b6b">model, settings, placement record</text>
+<rect x="400" y="60" width="480" height="540" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="412" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">Analysis (src/agent_state_profiler/analysis, taxonomy, adapter)</text>
+<rect x="420" y="100" width="440" height="96" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="432" y="125" font-size="15" font-weight="700" fill="#1d1d1f">memory_split  &quot;who was working&quot;</text>
+<text x="432" y="145.75" font-size="12.5" fill="#6b6b6b">episode time cut gap-free into pieces with one worker each:</text>
+<text x="432" y="164.5" font-size="12.5" fill="#6b6b6b">agent LLM / memory system (its LLM, embeddings, store) / env / glue</text>
+<text x="432" y="183.25" font-size="12.5" fill="#6b6b6b">backend-agnostic → compare runs, mem0 vs letta</text>
+<rect x="420" y="216" width="440" height="86" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="432" y="241" font-size="15" font-weight="700" fill="#1d1d1f">critical_path · breakdown · event_cost</text>
+<text x="432" y="261.75" font-size="12.5" fill="#6b6b6b">every ns of the runner&#x27;s wall time to one leaf, across processes</text>
+<text x="432" y="280.5" font-size="12.5" fill="#6b6b6b">waits, queueing, idle; why an event happened and what it cost</text>
+<rect x="420" y="322" width="440" height="110" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="432" y="347" font-size="15" font-weight="700" fill="#1d1d1f">state_graph · segments · offline_labeler · adapter.replay</text>
+<text x="432" y="367.75" font-size="12.5" fill="#6b6b6b">Action–State graph: lifetime, reuse, size, cost per state</text>
+<text x="432" y="386.5" font-size="12.5" fill="#6b6b6b">taxonomy state (5 functions × internal/external × volatile)</text>
+<text x="432" y="405.25" font-size="12.5" fill="#6b6b6b">per-segment LLM labels, human review sample and kappa; hint scores</text>
+<rect x="420" y="452" width="440" height="126" rx="8" fill="#e6f6f1" stroke="#00a888" stroke-width="1.6"/>
+<text x="432" y="477" font-size="15" font-weight="700" fill="#1d1d1f">resource_view · graph_view · report · hardware</text>
+<text x="432" y="497.75" font-size="12.5" fill="#6b6b6b">resource_view.html: timeline (who was working, turns, mem0 calls / inside),</text>
+<text x="432" y="516.5" font-size="12.5" fill="#6b6b6b">45 charts with capacities, shared-hardware marks, ordered table, only &lt;backend&gt;</text>
+<text x="432" y="535.25" font-size="12.5" fill="#6b6b6b">graph_view.html: graph explorer / report.md: call order and state list</text>
+<path d="M334,160 L420,148" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M334,300 L420,260" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M334,160 Q370,330 420,370" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M334,420 L420,500" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M334,300 Q360,520 420,520" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<rect x="920" y="60" width="456" height="540" rx="12" fill="none" stroke="#bbb" stroke-width="1.4" stroke-dasharray="6,4"/>
+<text x="932" y="80" font-size="13.5" font-weight="700" fill="#6b6b6b">Where it is read</text>
+<rect x="940" y="100" width="416" height="150" rx="8" fill="#e8f1fb" stroke="#338ced" stroke-width="1.6"/>
+<text x="952" y="125" font-size="15" font-weight="700" fill="#1d1d1f">Run site (site.py → web/, Vercel)</text>
+<text x="952" y="145.75" font-size="12.5" fill="#6b6b6b">Summary: results, hardware, memory tiles, comparison of runs</text>
+<text x="952" y="164.5" font-size="12.5" fill="#6b6b6b">Turns: prompt, reply and time per turn</text>
+<text x="952" y="183.25" font-size="12.5" fill="#6b6b6b">Memory ops: open one mem0 add and see what it did inside</text>
+<text x="952" y="202.0" font-size="12.5" fill="#6b6b6b">State graph · Resources · Report: the HTML views as built</text>
+<text x="952" y="220.75" font-size="12.5" fill="#6b6b6b">encrypted per run, opened with a password</text>
+<rect x="940" y="280" width="416" height="110" rx="8" fill="#f1f1f1" stroke="#9a9a9a" stroke-width="1.6"/>
+<text x="952" y="305" font-size="15" font-weight="700" fill="#1d1d1f">Documents</text>
+<text x="952" y="325.75" font-size="12.5" fill="#6b6b6b">docs/profiling.md: formats and tools</text>
+<text x="952" y="344.5" font-size="12.5" fill="#6b6b6b">docs/architecture.md: these figures</text>
+<text x="952" y="363.25" font-size="12.5" fill="#6b6b6b">Notion: Phoenix cluster structure, this page</text>
+<rect x="940" y="420" width="416" height="158" rx="8" fill="#fdebdd" stroke="#e76624" stroke-width="1.6"/>
+<text x="952" y="445" font-size="15" font-weight="700" fill="#1d1d1f">Questions this answers</text>
+<text x="952" y="465.75" font-size="12.5" fill="#6b6b6b">does the memory system take more time than the agent? (mem0: 53%)</text>
+<text x="952" y="484.5" font-size="12.5" fill="#6b6b6b">which states are reused, which are written once and never read</text>
+<text x="952" y="503.25" font-size="12.5" fill="#6b6b6b">do the hint words predict the real accesses? (adapter.replay)</text>
+<text x="952" y="522.0" font-size="12.5" fill="#6b6b6b">how much do measurements move: exclusive · one chip · shared node</text>
+<path d="M860,180 L940,175" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M860,520 Q900,420 940,200" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/>
+<path d="M860,370 Q900,440 940,470" fill="none" stroke="#8a8a8a" stroke-width="1.6" marker-end="url(#ah)"/></svg>

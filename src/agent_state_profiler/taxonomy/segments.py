@@ -1,10 +1,14 @@
 """Split a state's text into labeling units (segments), each with a logical id by content.
 
-One chunk mixes taxonomy states (task rules, this step's goal, the agent's action, a result page),
-so chunks are labeled per segment; memory records (one Mem0 fact, one HippoRAG fact) are
-one segment each.
+A segment is the unit the taxonomy labelers label (offline_labeler.py after the run,
+runtime_labeler.py during it). One chunk mixes taxonomy states (task rules, this step's goal,
+the agent's action, a result page), so chunks are labeled per segment; memory records (one
+Mem0 fact, one HippoRAG fact) are one segment each.
 
     split(obj, text) -> [Segment(seg_id, field, block, text)]
+    split_messages([(role, text), ...]) -> [Segment, ...]       # a prompt, per message
+
+    split('runner.memory_chunk', 'Step 1:\\nUser Instruction: buy a shirt\\nAgent Action: search[shirt]')
 
 seg_id = "seg:" + md5 of the whitespace-normalized text, with wrapper tokens removed
 ("Instruction: [SEP]"). The same rule repeated in the instruction and the observation of
@@ -35,12 +39,27 @@ import hashlib
 import re
 from typing import List, NamedTuple
 
-MAX_UNIT = 1500
+MAX_UNIT = 1500   # chars: longer text is split by sentences
+SHORT_ITEM = 20   # chars: page items shorter than this are merged with their neighbours
+
 FIELDS = re.compile(r'^(Step \d+:|User Instruction:|Agent Action:|Env Observation:)', re.M)
 ASIN = re.compile(r'^B0[0-9A-Z]{8}$')
 PRICE = re.compile(r'^\$\s?\d')
 NAV = re.compile(r'^(Back to Search|Next >|< Prev|Search|Page \d+.*|Buy Now|Description|Features|Reviews|Attributes)$')
 WRAP = re.compile(r'^(WebShop\s*\[SEP\]\s*)?(Instruction:\s*\[SEP\]\s*)?')
+SENTENCE_END = re.compile(r'(?<=[.!?])\s+')
+BLANK_LINE = re.compile(r'\n\s*\n')
+STATUS_LINE = re.compile(r'\s*(Done:\s*(?:True|False))')
+DASH_SEPARATOR = re.compile(r'\n-{8,}\s*\n?')
+NUMBERED_ITEM_START = re.compile(r'\n\s*(?=\d+\.\s)')
+PRODUCT_LINE = re.compile(r'\s*Product \d+:')
+MEMCTX = re.compile(r'<memory_context>(.*?)</memory_context>', re.S)
+MEMORY = re.compile(r'<memory>(.*?)</memory>', re.S)
+USER_PREFIX = re.compile(r'^\s*User:\s*')
+
+GLOBAL_RULES = '*** GLOBAL RULES ***'
+STEP_HEADER = '*** What You Need to Buy'
+STEP_MARKERS = ('[SEP]', GLOBAL_RULES, '*** What You Need')
 
 
 class Segment(NamedTuple):
@@ -51,142 +70,200 @@ class Segment(NamedTuple):
 
 
 def norm(text):
+    """Whitespace-normalized text without the WebShop wrapper tokens."""
     return re.sub(r'\s+', ' ', WRAP.sub('', text.strip())).strip()
 
 
 def _seg(field, block, text):
+    """A Segment, or None for text that is empty after normalization."""
     t = norm(text)
-    return Segment('seg:' + hashlib.md5(t.encode()).hexdigest(), field, block, t) if t else None
+    if not t:
+        return None
+    return Segment('seg:' + hashlib.md5(t.encode()).hexdigest(), field, block, t)
 
 
-SHORT_ITEM = 20   # chars: page items shorter than this are merged with their neighbours
+def _non_empty(segments):
+    return [s for s in segments if s]
+
+
+def _is_step_record(text):
+    return bool(FIELDS.search(text)) and ('Agent Action:' in text or 'User Instruction:' in text)
+
+
+def _has_step_markers(text):
+    return any(marker in text for marker in STEP_MARKERS)
 
 
 def _by_sentences(field, block, text):
+    """One segment, or several of at most about MAX_UNIT characters cut at sentence ends."""
     if len(text) <= MAX_UNIT:
         return [_seg(field, block, text)]
-    out, cur = [], ''
-    for sent in re.split(r'(?<=[.!?])\s+', text):
-        if cur and len(cur) + len(sent) > MAX_UNIT:
-            out.append(_seg(field, block, cur))
-            cur = ''
-        cur += (' ' if cur else '') + sent
-    if cur:
-        out.append(_seg(field, block, cur))
+    out, current = [], ''
+    for sentence in SENTENCE_END.split(text):
+        if current and len(current) + len(sentence) > MAX_UNIT:
+            out.append(_seg(field, block, current))
+            current = ''
+        current += (' ' if current else '') + sentence
+    if current:
+        out.append(_seg(field, block, current))
     return out
 
 
+def _paragraphs(field, text):
+    out = []
+    for paragraph in BLANK_LINE.split(text):
+        if paragraph.strip():
+            out += _by_sentences(field, 'paragraph', paragraph)
+    return out
+
+
+# ---- a WebShop page ------------------------------------------------------------------------
+def _is_short_item(item):
+    return (len(item) < SHORT_ITEM and not ASIN.match(item) and not NAV.match(item)
+            and not item.startswith('Done:'))
+
+
+def _end_of_result(items, start):
+    """Index after the search result that starts with the ASIN at items[start]:
+    ASIN [SEP] title ... [SEP] price, ending at the price or before the next ASIN."""
+    end = start + 1
+    while end < len(items) and not ASIN.match(items[end]):
+        end += 1
+        if PRICE.match(items[end - 1]):
+            break
+    return end
+
+
 def _page(field, text):
-    """[SEP]-separated page content: navigation, search results, other items."""
+    """[SEP]-separated page content: navigation (dropped, see module docstring), search
+    results, the status line, other items."""
     # the status line can follow the last item without a [SEP] ("... $1096.99\nDone: False")
-    text = re.sub(r'\s*(Done:\s*(?:True|False))', r' [SEP] \1', text)
+    text = STATUS_LINE.sub(r' [SEP] \1', text)
     items = [x.strip() for x in text.split('[SEP]')]
     items = [x for x in items if x]
-    out, nav, i = [], [], 0
+    out = []
     short = []          # consecutive tiny items ("size", "55 inch", ...) become one segment
 
-    def flush():
+    def flush_short():
         if short:
             out.append(_seg(field, 'page_item', ' | '.join(short)))
             short.clear()
+
+    i = 0
     while i < len(items):
-        x = items[i]
-        if len(x) < SHORT_ITEM and not ASIN.match(x) and not NAV.match(x) and not x.startswith('Done:'):
-            short.append(x)
+        item = items[i]
+        if _is_short_item(item):
+            short.append(item)
             i += 1
             continue
-        flush()
-        if ASIN.match(x):
-            j = i + 1           # ASIN [SEP] title ... [SEP] price
-            while j < len(items) and not ASIN.match(items[j]):
-                j += 1
-                if PRICE.match(items[j - 1]):
-                    break
-            out.append(_seg(field, 'result', ' [SEP] '.join(items[i:j])))
-            i = j
+        flush_short()
+        if ASIN.match(item):
+            end = _end_of_result(items, i)
+            out.append(_seg(field, 'result', ' [SEP] '.join(items[i:end])))
+            i = end
             continue
-        if NAV.match(x):
-            nav.append(x)
-        elif x.startswith('Done:'):
-            out.append(_seg(field, 'status', x))
+        if NAV.match(item):
+            pass                                      # navigation: dropped
+        elif item.startswith('Done:'):
+            out.append(_seg(field, 'status', item))
         else:
-            out += [s for s in _by_sentences(field, 'page_item', x)]
+            out += _by_sentences(field, 'page_item', item)
         i += 1
-    flush()
-    return out          # nav items are dropped (see module docstring)
+    flush_short()
+    return out
+
+
+# ---- task text -----------------------------------------------------------------------------
+def _global_rules(field, part):
+    """Preamble before *** GLOBAL RULES ***, then one segment per numbered rule."""
+    out = []
+    preamble, rules = part.split(GLOBAL_RULES, 1)
+    if preamble.strip():
+        out += _by_sentences(field, 'preamble', preamble)
+    for rule in NUMBERED_ITEM_START.split(rules.strip()):
+        if rule.strip():
+            out.append(_seg(field, 'rule', rule))
+    return out
+
+
+def _current_step(field, part):
+    """The *** What You Need to Buy at Current Step *** block: intro, then per product its
+    header, goal, preference, options and notes; a page that follows without a ---- separator."""
+    out = []
+    body = part.split('***', 2)[-1]
+    lines = [line for line in body.split('\n') if line.strip()]
+    i = 0
+    intro = []
+    while i < len(lines) and not PRODUCT_LINE.match(lines[i]):
+        intro.append(lines[i])
+        i += 1
+    if intro:
+        out.append(_seg(field, 'step_intro', '\n'.join(intro)))
+    while i < len(lines):
+        line = lines[i].strip()
+        if '[SEP]' in line:
+            # the page observation can follow the step block without a ---- separator
+            out += _page(field, '\n'.join(lines[i:]))
+            break
+        if re.match(r'Product \d+:', line):
+            header = [line]
+            if i + 1 < len(lines) and lines[i + 1].strip().startswith('###'):
+                header.append(lines[i + 1])
+                i += 1
+            out.append(_seg(field, 'product_header', '\n'.join(header)))
+        elif line.startswith('**Goal:**'):
+            out.append(_seg(field, 'goal', line))
+        elif line.startswith('**Preference:**'):
+            out.append(_seg(field, 'preference', line))
+        elif line.startswith('**Available Options:**'):
+            options = [line]
+            while i + 1 < len(lines) and lines[i + 1].strip().startswith('- '):
+                options.append(lines[i + 1])
+                i += 1
+            out.append(_seg(field, 'options', '\n'.join(options)))
+        else:
+            out.append(_seg(field, 'note', line))
+        i += 1
+    return out
 
 
 def _step_block(field, text):
     """Task text: preamble, GLOBAL RULES (one unit per rule), current-step block, page."""
     out = []
     # the page (results etc.) follows the last ---- separator and starts with [SEP]
-    parts = re.split(r'\n-{8,}\s*\n?', text)
-    for part in parts:
-        p = part.strip()
-        if not p:
+    for part in DASH_SEPARATOR.split(text):
+        part = part.strip()
+        if not part:
             continue
-        if '*** GLOBAL RULES ***' in p:
-            pre, rules = p.split('*** GLOBAL RULES ***', 1)
-            if pre.strip():
-                out += _by_sentences(field, 'preamble', pre)
-            for r in re.split(r'\n\s*(?=\d+\.\s)', rules.strip()):
-                if r.strip():
-                    out.append(_seg(field, 'rule', r))
-        elif '*** What You Need to Buy' in p:
-            body = p.split('***', 2)[-1]
-            lines = [l for l in body.split('\n') if l.strip()]
-            i = 0
-            intro = []
-            while i < len(lines) and not re.match(r'\s*Product \d+:', lines[i]):
-                intro.append(lines[i])
-                i += 1
-            if intro:
-                out.append(_seg(field, 'step_intro', '\n'.join(intro)))
-            while i < len(lines):
-                l = lines[i].strip()
-                if '[SEP]' in l:
-                    # the page observation can follow the step block without a ---- separator
-                    out += _page(field, '\n'.join(lines[i:]))
-                    break
-                if re.match(r'Product \d+:', l):
-                    hdr = [l]
-                    if i + 1 < len(lines) and lines[i + 1].strip().startswith('###'):
-                        hdr.append(lines[i + 1])
-                        i += 1
-                    out.append(_seg(field, 'product_header', '\n'.join(hdr)))
-                elif l.startswith('**Goal:**'):
-                    out.append(_seg(field, 'goal', l))
-                elif l.startswith('**Preference:**'):
-                    out.append(_seg(field, 'preference', l))
-                elif l.startswith('**Available Options:**'):
-                    opts = [l]
-                    while i + 1 < len(lines) and lines[i + 1].strip().startswith('- '):
-                        opts.append(lines[i + 1])
-                        i += 1
-                    out.append(_seg(field, 'options', '\n'.join(opts)))
-                else:
-                    out.append(_seg(field, 'note', l))
-                i += 1
-        elif '[SEP]' in p:
-            out += _page(field, p)
+        if GLOBAL_RULES in part:
+            out += _global_rules(field, part)
+        elif STEP_HEADER in part:
+            out += _current_step(field, part)
+        elif '[SEP]' in part:
+            out += _page(field, part)
         else:
-            out += _by_sentences(field, 'text', p)
+            out += _by_sentences(field, 'text', part)
     return out
 
 
-MEMCTX = re.compile(r'<memory_context>(.*?)</memory_context>', re.S)
-MEMORY = re.compile(r'<memory>(.*?)</memory>', re.S)
-STEP_MARKERS = ('[SEP]', '*** GLOBAL RULES ***', '*** What You Need')
-
-
-def _paragraphs(field, text):
+def _step_record(text):
+    """A step record split at its field markers; "Step N:" only orders the record."""
     out = []
-    for para in re.split(r'\n\s*\n', text):
-        if para.strip():
-            out += _by_sentences(field, 'paragraph', para)
+    marks = list(FIELDS.finditer(text))
+    for k, mark in enumerate(marks):
+        end = marks[k + 1].start() if k + 1 < len(marks) else len(text)
+        body = text[mark.end():end]
+        name = mark.group(1).rstrip(':').lower().replace(' ', '_')
+        if name.startswith('step'):
+            continue
+        if name == 'agent_action':
+            out.append(_seg('action', 'action', body))
+        else:
+            out += _step_block(name, body)
     return out
 
 
+# ---- entry points --------------------------------------------------------------------------
 def split_messages(parts) -> List[Segment]:
     """A prompt as [(role, text)]: assistant replies are earlier actions (block 'action'); a
     <memory_context> is split into its <memory> records, which get the same seg_id as the
@@ -197,47 +274,37 @@ def split_messages(parts) -> List[Segment]:
             continue
         field = role or 'message'
         if role == 'assistant':
-            t = text.strip()
-            out += [_seg(field, 'action', t)] if len(t) <= MAX_UNIT else _paragraphs(field, t)
+            reply = text.strip()
+            out += [_seg(field, 'action', reply)] if len(reply) <= MAX_UNIT else _paragraphs(field, reply)
             continue
-        m = MEMCTX.search(text)
-        if m:
-            out += [_seg('memory_context', 'record', x) for x in MEMORY.findall(m.group(1))]
-            text = text[:m.start()] + text[m.end():]
-        text = re.sub(r'^\s*User:\s*', '', text)
-        if FIELDS.search(text) and ('Agent Action:' in text or 'User Instruction:' in text):
+        memory_context = MEMCTX.search(text)
+        if memory_context:
+            out += [_seg('memory_context', 'record', x) for x in MEMORY.findall(memory_context.group(1))]
+            text = text[:memory_context.start()] + text[memory_context.end():]
+        text = USER_PREFIX.sub('', text)
+        if _is_step_record(text):
             out += split('runner.memory_chunk', text)
-        elif any(k in text for k in STEP_MARKERS):
+        elif _has_step_markers(text):
             out += _step_block(field, text)
         else:
             out += _paragraphs(field, text)
-    return [s for s in out if s]
+    return _non_empty(out)
 
 
 def split(obj, text) -> List[Segment]:
+    """The segments of one state's text; obj is the state's kind (e.g. 'env.observation')."""
     if not text or not text.strip():
         return []
-    if FIELDS.search(text) and ('Agent Action:' in text or 'User Instruction:' in text):
-        out = []
-        marks = list(FIELDS.finditer(text))
-        for k, m in enumerate(marks):
-            body = text[m.end(): marks[k + 1].start() if k + 1 < len(marks) else len(text)]
-            name = m.group(1).rstrip(':').lower().replace(' ', '_')
-            if name.startswith('step'):
-                continue        # "Step N:" header only orders the record
-            if name == 'agent_action':
-                out.append(_seg('action', 'action', body))
-            else:
-                out += _step_block(name, body)
-        return [s for s in out if s]
-    if any(k in text for k in STEP_MARKERS):
+    if _is_step_record(text):
+        return _non_empty(_step_record(text))
+    if _has_step_markers(text):
         # task text or a WebShop page outside a step record (env.observation, a prompt
         # message): split like a step record, so each GLOBAL RULE, the budget, the step's goal
         # and options and each result are their own units
-        return [s for s in _step_block(obj.split('.')[-1], text) if s]
+        return _non_empty(_step_block(obj.split('.')[-1], text))
     if len(text) <= MAX_UNIT:
-        return [s for s in [_seg('record', 'record', text)] if s]
+        return _non_empty([_seg('record', 'record', text)])
     out = []
-    for para in re.split(r'\n\s*\n', text):
-        out += _by_sentences('record', 'paragraph', para)
-    return [s for s in out if s]
+    for paragraph in BLANK_LINE.split(text):
+        out += _by_sentences('record', 'paragraph', paragraph)
+    return _non_empty(out)

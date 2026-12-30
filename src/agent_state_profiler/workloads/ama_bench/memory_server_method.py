@@ -9,7 +9,7 @@ patched MemoryArena), reached over HTTP. One memory store per episode:
                                        the server chunks it by the backend's token cap)
     memory_retrieve(memory, question) -> /memory/wrap_user_prompt, memory part only
 
-Settings come from the environment (scripts/run_ama_bench.sh sets them):
+Settings come from the environment (scripts/run/ama_bench.sh sets them):
   ASP_MEM_PORT / ASP_MEMORY_URL   memory server address
   ASP_MEMORY_INIT_KWARGS          JSON constructor kwargs for the backend (LLM, embedding)
 """

@@ -1,3 +1,5 @@
 node_modules/
 dist/
 *.tsbuildinfo
+# run data: written by analysis/site.py (encrypted, deployed by scripts/update_site.sh)
+public/site-data/

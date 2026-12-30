@@ -76,6 +76,9 @@ FORCE_TEXT = ('Considering the limited time by the user, I have to give the solu
               'the thinking directly now.')
 
 
+MIN_ANSWER = 4      # tokens; the shortest agent action, click[x], is longer
+
+
 def think_budget() -> int:
     return int(os.environ.get('ASP_AGENT_THINK_BUDGET') or 0)
 
@@ -115,16 +118,29 @@ def _event(kind, **data):
         pass
 
 
+def _needs_second(finish, content, reasoning, tool_calls) -> bool:
+    """Cut off by the budget, or ended with thinking but neither an answer nor a tool call."""
+    if finish == 'length':
+        return True
+    ended_in_thinking = bool(reasoning) and not (content or '').strip() and not tool_calls
+    return finish == 'stop' and ended_in_thinking
+
+
 class ThinkBudget:
     """One agent call with thinking capped at `budget` tokens, returned as if it were one call.
 
     Call 1 runs with max_tokens = budget. If it stops on length:
       - still thinking (no answer text): call 2 continues the same assistant turn with the
-        thinking so far as reasoning_content and FORCE_TEXT as the start of the answer
-        (continue_final_message, so the template closes </think> before it and the model
-        writes the answer after it). FORCE_TEXT is not returned to the caller.
+        thinking so far plus FORCE_TEXT as its reasoning and an empty answer
+        (continue_final_message, so the template closes </think> and the model writes the
+        answer after it). FORCE_TEXT is not returned to the caller.
       - answer already started: call 2 continues the answer (same mechanism, the partial
         answer as content), so the budget never cuts an answer the original cap allowed.
+    A call that stops by itself with thinking but no answer (the model ended its turn inside
+    the thinking) gets the same call 2, without FORCE_TEXT.
+    The thinking is sent under both names: vLLM 0.18 reads only `reasoning` from a request
+    message and silently drops `reasoning_content` (until 2026-12-23 call 2 therefore saw no
+    thinking and ended at once: empty answers). MIN_ANSWER keeps call 2 from ending at once.
     Call 2's max_tokens = original cap - call 1's completion tokens (no cap if none was set).
     Both calls go through the LLM observer (each its own LLM span); a 'think_budget_forced'
     event between them records why. The Qwen3.x chat template renders an assistant message
@@ -167,11 +183,11 @@ class ThinkBudget:
             return _BudgetStream(self, self.call(**first))
         r = self.call(**first)
         ch = r.choices[0]
-        if ch.finish_reason != 'length':
-            return r
         msg = ch.message
+        if not _needs_second(ch.finish_reason, msg.content, _reasoning_of(msg), getattr(msg, 'tool_calls', None)):
+            return r
         used = getattr(r.usage, 'completion_tokens', None) or self.budget
-        r2 = self.call(**self.second(_reasoning_of(msg) or '', msg.content or '', used))
+        r2 = self.call(**self.second(_reasoning_of(msg) or '', msg.content or '', used, ch.finish_reason))
         m2 = r2.choices[0].message
         tail = m2.content or _reasoning_of(m2) or ''
         answer = (msg.content or '') + tail
@@ -179,20 +195,24 @@ class ThinkBudget:
         r2.usage = _add_usage(r.usage, r2.usage)
         return r2
 
-    def second(self, reasoning, partial, used):
+    def second(self, reasoning, partial, used, finish='length'):
         """kwargs of call 2: same request, the assistant turn so far appended and continued."""
         forced = not partial.strip()
-        content = FORCE_TEXT if forced else partial
+        content = '' if forced else partial
+        if forced and finish == 'length':
+            reasoning = reasoning.rstrip() + '\n\n' + FORCE_TEXT
         kw = dict(self.kwargs)
         kw['messages'] = list(self.kwargs.get('messages') or []) + [
-            {'role': 'assistant', 'reasoning_content': reasoning, 'content': content}]
+            {'role': 'assistant', 'reasoning': reasoning, 'reasoning_content': reasoning, 'content': content}]
         extra = dict(kw.get('extra_body') or {})
         extra.update(continue_final_message=True, add_generation_prompt=False)
+        if forced:
+            extra['min_tokens'] = MIN_ANSWER
         kw['extra_body'] = extra
         if self.cap is not None:
-            kw[self.key] = max(1, self.cap - used)
+            kw[self.key] = max(MIN_ANSWER, self.cap - used)
         _event('think_budget_forced', budget=self.budget, used_tokens=used, cap=self.cap,
-               mode='close_thinking' if forced else 'continue_answer',
+               mode='continue_answer' if not forced else 'close_thinking' if finish == 'length' else 'missing_answer',
                reasoning_chars=len(reasoning), partial_answer_chars=len(partial))
         return kw
 
@@ -207,7 +227,7 @@ class _BudgetStream:
         self._gen = self._run()
 
     def _run(self):
-        reasoning, content, finish_chunk, usage_chunk, finish = [], [], None, None, None
+        reasoning, content, tools, finish_chunk, usage_chunk, finish = [], [], False, None, None, None
         for c in self.s1:
             if getattr(c, 'usage', None) is not None and not c.choices:
                 usage_chunk = c
@@ -221,11 +241,12 @@ class _BudgetStream:
                         reasoning.append(r)
                     if getattr(d, 'content', None):
                         content.append(d.content)
+                    tools = tools or bool(getattr(d, 'tool_calls', None))
                 if ch.finish_reason:
                     finish, finish_chunk = ch.finish_reason, c
                     continue
             yield c
-        if finish != 'length':
+        if not _needs_second(finish, ''.join(content), ''.join(reasoning), tools):
             if finish_chunk is not None:
                 yield finish_chunk
             if usage_chunk is not None:
@@ -236,7 +257,7 @@ class _BudgetStream:
             yield finish_chunk
         u1 = getattr(usage_chunk, 'usage', None)
         used = getattr(u1, 'completion_tokens', None) or self.tb.budget
-        kw = self.tb.second(''.join(reasoning), ''.join(content), used)
+        kw = self.tb.second(''.join(reasoning), ''.join(content), used, finish)
         self.s2 = self.tb.call(**kw)
         for c in self.s2:
             if getattr(c, 'usage', None) is not None and not c.choices:
@@ -276,7 +297,8 @@ class _BudgetStream:
 
 
 def install_memory_options() -> dict:
-    """For the memory server: floor max_tokens and set reasoning_effort on every call."""
+    """For the memory server: floor max_tokens (and set it where a call leaves it out) and set
+    reasoning_effort on every call."""
     floor = int(os.environ.get('ASP_MEMORY_MAX_TOKENS') or 0)
     effort = os.environ.get('ASP_MEMORY_REASONING_EFFORT')
     if not floor and not effort:
@@ -292,10 +314,15 @@ def install_memory_options() -> dict:
             for key in ('max_tokens', 'max_completion_tokens'):
                 if kwargs.get(key) is not None and kwargs[key] < floor:
                     kwargs[key] = floor
+            # A call with no limit (Letta sends none) also gets the floor: unlimited, Qwen's
+            # thinking ran to 33785 tokens in one Letta step (575 s) and the runner's 300 s
+            # memory request timed out (job 17855972).
+            if kwargs.get('max_tokens') is None and kwargs.get('max_completion_tokens') is None:
+                kwargs['max_tokens'] = floor
         if effort:
             kwargs.setdefault('reasoning_effort', effort)
         return original(self, *args, **kwargs)
 
     create._asp_memory_options = True
     Completions.create = create
-    return {'max_tokens_floor': floor, 'reasoning_effort': effort}
+    return {'max_tokens_floor': floor, 'max_tokens_when_unset': floor or None, 'reasoning_effort': effort}

@@ -1,4 +1,9 @@
-"""Locations shared by the profiler modules, all overridable through the environment."""
+"""Locations shared by the profiler modules, all overridable through the environment.
+
+    REPO_ROOT   the checkout this package runs from (configs/, web/, third_party/ live here)
+    arena()     the patched MemoryArena checkout ($ASP_MEMORYARENA)
+    out_dir()   the directory of the current run ($ASP_OUT)
+"""
 import os
 from pathlib import Path
 
@@ -6,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def arena() -> Path:
-    """The patched MemoryArena checkout (scripts/setup.sh prepares the default one)."""
+    """The patched MemoryArena checkout (scripts/setup/setup.sh prepares the default one)."""
     return Path(os.environ.get("ASP_MEMORYARENA", REPO_ROOT / "third_party" / "MemoryArena")).resolve()
 
 

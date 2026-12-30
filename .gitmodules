@@ -6,3 +6,7 @@
 	path = third_party/AMA-Bench
 	url = https://github.com/AMA-Bench/AMA-Bench
 	ignore = dirty
+[submodule "third_party/BEAM"]
+	path = third_party/BEAM
+	url = https://github.com/mohammadtavakoli78/BEAM
+	ignore = dirty

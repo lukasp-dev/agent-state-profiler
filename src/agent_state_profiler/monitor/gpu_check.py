@@ -3,6 +3,8 @@ clocks (overheating, hardware slowdown), so a long measured run does not start o
 
     python -m agent_state_profiler.monitor.gpu_check [--seconds 20] [--out gpu_check.json]
 
+Run by the job script (gpu_check in scripts/lib/servers.sh) before the model servers start.
+
 Each visible GPU runs bf16 matrix multiplies for --seconds (all GPUs at once, as in the run).
 During the second half NVML is read every 0.25 s: SM clock, temperature, throttle reasons.
 A GPU fails when, under that load:

@@ -9,7 +9,7 @@ The process inherits PYTHONPATH from the runner, which adds this package's src/.
 """
 import os
 
-# ASP_WEBSHOP_SEARCH_ROOT: a node-local copy of the Lucene search index (run_shopping.sh).
+# ASP_WEBSHOP_SEARCH_ROOT: a node-local copy of the Lucene search index (run/shopping.sh).
 # The index is memory-mapped; page-faulting it in from a cold network filesystem (Lustre)
 # stalled the first search for 20+ minutes. MemoryArena's run_shopping.py hard-codes
 # MEMORYARENA_WEBSHOP_SEARCH_ROOT for this process, so override it here, before the

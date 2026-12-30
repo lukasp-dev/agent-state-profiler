@@ -1,5 +1,8 @@
 """Per-process hardware counters through perf_event_open(2), without the perf binary.
 
+Used by the resources.jsonl sampler (resources.py, the `hw` field of each sample) and, one
+group per thread, by tracing/action_counters.py inside traced processes.
+
 The cluster nodes have no perf binary, and kernel.perf_event_paranoid is 2. At that level
 an unprivileged user can still count user-space events of its own processes
 (exclude_kernel=1, exclude_hv=1). This module opens one counter group per thread of the
@@ -19,8 +22,8 @@ user code. cache_misses is the generic last-level-cache miss event (LONGEST_LAT_
 on Intel). The proxy ignores prefetches, writebacks, kernel-side traffic and other
 processes. llc_read_misses (the HW_CACHE LL/READ/MISS event) is kept raw. On the login
 node's Xeon 6972P it read about 500/s against about 15M/s cache_misses for a streaming
-loop, so do not use it as the traffic proxy. True memory bandwidth needs uncore (IMC) counters, which require system-wide
-access that paranoid=2 does not allow.
+loop, so do not use it as the traffic proxy. True memory bandwidth needs uncore (IMC)
+counters, which require system-wide access that paranoid=2 does not allow.
 
 Threads: counters are per thread (no inherit), so every sample rescans /proc/<pid>/task
 and attaches new threads. A thread that exited keeps its final count in the open fd. That
@@ -72,7 +75,8 @@ def _open(type_, config, tid, group_fd):
     return fd
 
 
-class _Thread:
+class ThreadCounterGroup:
+    """One perf counter group (the given events) on one thread; tid 0 is the calling thread."""
     __slots__ = ('fds', 'last', 'events', 'times')
 
     def __init__(self, tid, events):
@@ -109,9 +113,11 @@ class _Thread:
 
 
 class HwCounters:
+    """Counter groups on every thread of the job's processes, summed per process group."""
+
     def __init__(self):
         self.reason = None
-        self.threads = {}               # tid -> _Thread
+        self.threads = {}               # tid -> ThreadCounterGroup
         self.owner = {}                 # tid -> pid
         self.failed = set()             # tids that could not be attached (gone or refused)
         self.events = list(EVENTS)
@@ -126,7 +132,7 @@ class HwCounters:
         tid = ctypes.CDLL(None).syscall(186) if os.uname().machine == 'x86_64' else os.getpid()
         while self.events:
             try:
-                _Thread(tid, self.events).close()
+                ThreadCounterGroup(tid, self.events).close()
                 return
             except OSError as e:
                 if len(self.events) == 1 or e.errno in (1, 13):     # EPERM / EACCES: no point
@@ -136,7 +142,7 @@ class HwCounters:
                 bad = None              # find which event fails on its own
                 for ev in self.events:
                     try:
-                        _Thread(tid, [ev]).close()
+                        ThreadCounterGroup(tid, [ev]).close()
                     except OSError:
                         bad = ev
                         break
@@ -158,9 +164,12 @@ class HwCounters:
         out = {}
         seen = {}
 
+        def group_totals(group):
+            return out.setdefault(group, dict.fromkeys(names, 0) | {'threads_attached': 0, 'threads_seen': 0,
+                                                                     '_frac': [], 'processes': 0})
+
         def acc(group, delta, frac):
-            g = out.setdefault(group, dict.fromkeys(names, 0) | {'threads_attached': 0, 'threads_seen': 0,
-                                                                  '_frac': [], 'processes': 0})
+            g = group_totals(group)
             for k, v in zip(names, delta):
                 g[k] += v
             g['_frac'].append(frac)         # (enabled, running) deltas
@@ -170,8 +179,7 @@ class HwCounters:
                 tids = [int(t) for t in os.listdir(f'/proc/{pid}/task')]
             except OSError:
                 continue
-            g = out.setdefault(group, dict.fromkeys(names, 0) | {'threads_attached': 0, 'threads_seen': 0,
-                                                                  '_frac': [], 'processes': 0})
+            g = group_totals(group)
             g['processes'] += 1
             g['threads_seen'] += len(tids)
             for tid in tids:
@@ -180,7 +188,7 @@ class HwCounters:
                     if self._fds() + len(self.events) > self.max_fds:
                         continue
                     try:
-                        th = _Thread(tid, self.events)
+                        th = ThreadCounterGroup(tid, self.events)
                     except OSError:
                         self.failed.add(tid)
                         continue

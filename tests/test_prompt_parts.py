@@ -3,12 +3,9 @@ server, EXTRACTED_FROM the WebShop session), earlier replies, and fixed prompt m
 Mem0's update lookups are READs of existing memories. The labeler keeps the first
 submission of one state's text."""
 import json
-import os
-import subprocess
-import sys
-from pathlib import Path
 
-SRC = str(Path(__file__).resolve().parents[1] / 'src')
+from agent_state_profiler.taxonomy.runtime_labeler import RuntimeLabeler
+from agent_state_profiler.taxonomy.segments import split
 
 SCRIPT = r'''
 from types import SimpleNamespace as NS
@@ -59,16 +56,8 @@ LLM().create(messages=conv)
 '''
 
 
-def _events(tmp_path):
-    return sorted((json.loads(l) for f in tmp_path.glob('trace-*.jsonl') for l in f.open()),
-                  key=lambda r: r['mono_ns'])
-
-
-def test_prompt_parts_and_update_lookups(tmp_path):
-    env = dict(os.environ, ASP_OUT=str(tmp_path), PYTHONPATH=SRC, ASP_SESSION_ID='s1')
-    env.pop('ASP_ADAPTER_SOCKET', None)
-    subprocess.run([sys.executable, '-c', SCRIPT], check=True, env=env, cwd=tmp_path)
-    ev = _events(tmp_path)
+def test_prompt_parts_and_update_lookups(run_traced, tmp_path):
+    ev = run_traced(SCRIPT, ASP_SESSION_ID='s1')
     acc = [e for e in ev if e['kind'] == 'state_access']
     der = [e for e in ev if e['kind'] == 'state_derive']
 
@@ -106,11 +95,8 @@ def test_prompt_parts_and_update_lookups(tmp_path):
 
 
 def test_labeler_keeps_first_submission():
-    sys.path.insert(0, SRC)
-    from agent_state_profiler.taxonomy.runtime_labeler import RuntimeLabeler
     c = RuntimeLabeler('http://127.0.0.1:1/v1', 'x', workers=0, snapshot='none')
     text = 'Step 1:\nUser Instruction: buy a blue shirt\nAgent Action: search[blue shirt]'
-    from agent_state_profiler.taxonomy.segments import split
     for s in split('runner.memory_chunk', text):
         c.cache[s.seg_id] = ('Execution', False)
     c.submit('chunk:1', 'runner.memory_chunk', text)

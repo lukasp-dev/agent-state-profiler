@@ -1,13 +1,9 @@
 """Environment state hooks (state_access, shopping): WebShop session / catalog and the env
 server's task state are recorded, reach the adapter as external states, and a purchase links
 the task state to the session it was read from."""
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
-
-SRC = str(Path(__file__).resolve().parents[1] / 'src')
+from agent_state_profiler.adapter import Adapter
+from agent_state_profiler.adapter.daemon import fixed_lookup, fixed_taxonomy_states
+from agent_state_profiler.adapter.live import FORWARD, apply, slim
 
 SCRIPT = r'''
 from types import SimpleNamespace as NS
@@ -51,18 +47,10 @@ lite.close(7)
 '''
 
 
-def test_env_state_reaches_adapter_as_external(tmp_path):
-    env = dict(os.environ, ASP_OUT=str(tmp_path), PYTHONPATH=SRC, ASP_SESSION_ID='s1')
-    env.pop('ASP_ADAPTER_SOCKET', None)
-    subprocess.run([sys.executable, '-c', SCRIPT], check=True, env=env, cwd=tmp_path)
-
-    from agent_state_profiler.adapter import Adapter
-    from agent_state_profiler.adapter.daemon import fixed_taxonomy_states
-    from agent_state_profiler.adapter.live import FORWARD, apply, slim
-    events = sorted((json.loads(l) for f in tmp_path.glob('trace-*.jsonl') for l in f.open()),
-                    key=lambda r: r['mono_ns'])
+def test_env_state_reaches_adapter_as_external(run_traced):
+    events = run_traced(SCRIPT, ASP_SESSION_ID='s1')
     fixed, external = fixed_taxonomy_states()
-    a = Adapter(taxonomy_at_creation=lambda h, k: (fixed[k], False) if k in fixed else None)
+    a = Adapter(taxonomy_at_creation=fixed_lookup(fixed))
     for r in events:
         if r['kind'] in FORWARD:
             apply(a, slim(r), external)
